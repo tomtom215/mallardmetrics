@@ -156,7 +156,7 @@
       "id": 2,
       "type": "stat",
       "title": "Behavioral extension loaded",
-      "description": "No means funnels, retention, sessions, sequences and flow answer 503.",
+      "description": "No means funnels, retention, sequences and flow answer 503.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"

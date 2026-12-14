@@ -4,15 +4,14 @@ use crate::query::QueryScope;
 use crate::query::cache::{CacheKey, cache_key};
 use crate::query::scoped::ColdReads;
 use crate::query::{
-    Filter, UNKNOWN_VALUE, breakdowns, events, export, flow, funnel, metrics, parquet_export,
-    realtime, retention, revenue, sequences, timeseries,
+    Filter, UNKNOWN_VALUE, breakdowns, events, flow, funnel, metrics, realtime, retention, revenue,
+    sequences, timeseries,
 };
 use crate::storage::parquet::ErasureReport;
-use axum::body::{Body, Bytes};
+use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::{StatusCode, header};
+use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use axum::{Json, http::HeaderValue};
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -52,7 +51,7 @@ pub struct StatsParams {
     pub compare: Option<String>,
 }
 
-fn default_period() -> String {
+pub(crate) fn default_period() -> String {
     "30d".to_string()
 }
 
@@ -85,23 +84,57 @@ impl Compare {
     }
 }
 
-/// A canonical, order-independent rendering of a filter set for cache keys.
-///
-/// Derived from the *parsed* filters rather than the raw string, so two
-/// spellings of the same segment share a cache entry, and sorted so the order
-/// they were written in does not matter. Two different segments cannot collide:
-/// the cache key that consumes this is itself length-prefixed.
+/// A filter set as [`parse_filters`] reads it, in the order given.
+pub fn render_filters(filters: &[Filter]) -> String {
+    let rendered: Vec<String> = filters
+        .iter()
+        .map(|f| {
+            let op = if f.negated { "!=" } else { "==" };
+            format!("{}{op}{}", f.dimension.slug(), escape_value(&f.value))
+        })
+        .collect();
+    rendered.join(";")
+}
+
+/// The characters with a meaning in the filter syntax, and their escapes.
+const ESCAPES: [(char, &str); 4] = [('%', "%25"), (';', "%3B"), ('=', "%3D"), ('!', "%21")];
+
+fn escape_value(value: &str) -> String {
+    // `%` is first, so an escape added later is not escaped again.
+    ESCAPES.iter().fold(value.to_string(), |out, (c, escape)| {
+        out.replace(*c, escape)
+    })
+}
+
+/// Undo [`escape_value`]. Any other `%xx` is left as it is: page paths are stored
+/// percent-encoded, and filters written before escaping existed contain them raw.
+fn unescape_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(at) = rest.find('%') {
+        out.push_str(&rest[..at]);
+        let escape = rest.get(at..at + 3);
+        let known = ESCAPES
+            .iter()
+            .find(|(_, e)| escape.is_some_and(|found| found.eq_ignore_ascii_case(e)));
+        if let Some((c, _)) = known {
+            out.push(*c);
+            rest = &rest[at + 3..];
+        } else {
+            out.push('%');
+            rest = &rest[at + 1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A filter set as a cache key: the order the filters were written in does not
+/// matter, and two different sets never share one.
 pub fn filters_cache_key(filters: &[Filter]) -> String {
     let mut parts: Vec<String> = filters
         .iter()
-        .map(|f| {
-            format!(
-                "{}{}{}",
-                f.dimension.slug(),
-                if f.negated { "!=" } else { "==" },
-                f.value
-            )
-        })
+        .map(|f| render_filters(std::slice::from_ref(f)))
         .collect();
     parts.sort_unstable();
     parts.dedup();
@@ -132,7 +165,8 @@ pub const MAX_FILTER_VALUE_LEN: usize = 512;
 /// a breakdown displays for `NULL`, and matches `NULL` here for the same reason.
 ///
 /// `;` separates filters and `,` does not, because values legitimately contain
-/// commas — a UTM campaign or a page title, for instance.
+/// commas. A value containing `;`, `=`, `!` or `%` writes them as `%3B`, `%3D`,
+/// `%21` and `%25`.
 ///
 /// # Errors
 ///
@@ -150,20 +184,19 @@ pub fn parse_filters(raw: &str) -> Result<Vec<Filter>, ApiError> {
         if part.is_empty() {
             continue;
         }
-        // `!=` is checked first: `==` would otherwise never be reached for it,
-        // and splitting on `=` alone would mangle both.
-        let (name, negated, value) = if let Some((n, v)) = part.split_once("!=") {
-            (n, true, v)
-        } else if let Some((n, v)) = part.split_once("==") {
-            (n, false, v)
-        } else {
+        // The first operator is the one after the dimension's name; another may
+        // follow inside the value.
+        let operator = [("==", false), ("!=", true)]
+            .into_iter()
+            .filter_map(|(op, negated)| part.find(op).map(|at| (at, negated)))
+            .min();
+        let Some((at, negated)) = operator else {
             return Err(ApiError::BadRequest(format!(
                 "Invalid filter {part:?}. Use 'dimension==value' or 'dimension!=value'."
             )));
         };
-
-        let name = name.trim();
-        let value = value.trim();
+        let name = part[..at].trim();
+        let value = unescape_value(part[at + 2..].trim());
         if value.is_empty() {
             return Err(ApiError::BadRequest(format!(
                 "Filter {name:?} has no value. Use '{name}=={UNKNOWN_VALUE}' to \
@@ -193,7 +226,7 @@ pub fn parse_filters(raw: &str) -> Result<Vec<Filter>, ApiError> {
         filters.push(Filter {
             dimension,
             negated,
-            value: value.to_string(),
+            value,
         });
     }
 
@@ -254,18 +287,14 @@ impl StatsParams {
     ///
     /// An explicit `start_date`/`end_date` pair wins over `period`; both are
     /// parsed as `YYYY-MM-DD` and capped at [`MAX_RANGE_DAYS`] so a request
-    /// cannot ask for an unbounded partition scan. Giving only one of the two is
-    /// an error: it used to be ignored and the default 30-day period answered
-    /// instead, so a client that mistyped one parameter silently got a report
-    /// for a different range.
+    /// cannot ask for an unbounded partition scan. Giving only one of the two
+    /// is an error rather than a report for some other range.
     ///
     /// # Periods
     ///
     /// `Nd` is the last N calendar days **including today**, so `7d` is seven
-    /// daily buckets (as in Plausible and Matomo), not eight. It used to start N
-    /// days back and so spanned N+1 days under an N-day label. `12mo` is the
-    /// twelve months ending today, inclusive. All dates are UTC; sites have no
-    /// time zone of their own, so a day boundary is a UTC boundary.
+    /// daily buckets. `12mo` is the twelve months ending today, inclusive. All
+    /// dates are UTC; sites have no time zone of their own.
     ///
     /// # Errors
     ///
@@ -276,7 +305,7 @@ impl StatsParams {
     }
 
     /// [`StatsParams::date_range`] with today's date supplied, so the period
-    /// arithmetic can be tested exactly (LESSONS L23).
+    /// arithmetic can be tested exactly.
     ///
     /// # Errors
     ///
@@ -405,21 +434,49 @@ impl DateRange {
         })
     }
 
+    /// Whether `now` is in this range, so that the range is still filling up.
+    fn holds(&self, now: chrono::NaiveDateTime) -> bool {
+        let bound = |raw: &str| crate::query::parse_bound(raw);
+        bound(&self.start)
+            .zip(bound(&self.end))
+            .is_some_and(|(start, end)| (start..end).contains(&now))
+    }
+
+    /// This earlier window, cut where `current` has got to by `now`.
+    ///
+    /// Today's traffic until noon compares with yesterday's until noon. Against
+    /// the whole of yesterday every morning would look like a collapse. `now` is
+    /// taken to the minute so that the result can be cached.
+    #[must_use]
+    fn elapsed_as_of(mut self, current: &Self, now: chrono::NaiveDateTime) -> Self {
+        let bound = |raw: &str| crate::query::parse_bound(raw);
+        if current.holds(now)
+            && let (Some(end), Some(own_end)) = (bound(&current.end), bound(&self.end))
+        {
+            let left = chrono::Duration::minutes((end - now).num_minutes());
+            self.end = (own_end - left).format("%Y-%m-%d %H:%M:%S").to_string();
+        }
+        self
+    }
+
     /// The inclusive last day of the range, for display.
     ///
     /// `end` is stored exclusive, so showing it verbatim would name a day the
     /// report does not cover.
     pub fn inclusive_end(&self) -> String {
-        parse_date(&self.end, "end_date")
-            .ok()
-            .and_then(|d| d.pred_opt())
-            .map_or_else(|| self.end.clone(), |d| d.to_string())
+        crate::query::parse_bound(&self.end)
+            .map(|end| end - chrono::Duration::microseconds(1))
+            .map_or_else(|| self.end.clone(), |last| last.date().to_string())
     }
 }
 
 fn parse_date(raw: &str, field: &str) -> Result<NaiveDate, ApiError> {
+    use chrono::Datelike;
     NaiveDate::parse_from_str(raw, "%Y-%m-%d")
-        .map_err(|_| ApiError::BadRequest(format!("Invalid {field} format. Use YYYY-MM-DD.")))
+        .ok()
+        // Far outside what a timestamp column and calendar arithmetic can take.
+        .filter(|date| (1970..=2200).contains(&date.year()))
+        .ok_or_else(|| ApiError::BadRequest(format!("Invalid {field}. Use YYYY-MM-DD.")))
 }
 
 // ── Query execution helpers ──────────────────────────────────────────────
@@ -427,7 +484,7 @@ fn parse_date(raw: &str, field: &str) -> Result<NaiveDate, ApiError> {
 /// How long a request may wait for a query slot, and how long a statement may run.
 ///
 /// The two budgets must not add up to more than the 30 s request timeout in
-/// `server.rs` (`Config::validate` enforces it; the defaults use all of it), so
+/// `server.rs` (`Config::validate` enforces it), so
 /// a query that overruns is interrupted here, with a message, rather than being
 /// abandoned by the timeout layer while its blocking thread keeps going. They
 /// come from `query_queue_wait_secs` and `query_deadline_secs` and travel in
@@ -469,10 +526,6 @@ struct Deadline {
     handle: parking_lot::Mutex<Option<Arc<duckdb::InterruptHandle>>>,
     /// Set by the watchdog before its first interrupt.
     fired: AtomicBool,
-    /// Milliseconds the query spent waiting on something other than DuckDB, added
-    /// to the allowance. Only a streaming export has any: time spent handing a
-    /// chunk to a slow client is not the statement running long.
-    credit_ms: std::sync::atomic::AtomicU64,
 }
 
 impl Deadline {
@@ -496,72 +549,45 @@ impl Deadline {
     fn fired(&self) -> bool {
         self.fired.load(Ordering::SeqCst)
     }
-
-    /// Give back time spent not executing the statement.
-    fn credit(&self, waited: Duration) {
-        let ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX);
-        self.credit_ms.fetch_add(ms, Ordering::SeqCst);
-    }
-
-    fn credited(&self) -> Duration {
-        Duration::from_millis(self.credit_ms.load(Ordering::SeqCst))
-    }
 }
 
 /// Run `f` on a reader connection, inside the tier read lock.
 ///
-/// # Lock order
+/// Lock order: a flush takes the exclusive tier lock and then the writer
+/// connection, and the writer can also be the only reader (a pool of one). So a
+/// reader never waits for the tier lock while holding a connection: it tries,
+/// and if a flush has it, lets go, waits for the flush, and starts again.
 ///
-/// Flushes take the exclusive tier lock and then the connection lock
-/// (LESSONS L28), so a reader that waited for the tier lock *while holding its
-/// connection* could deadlock against one when the pool shares the writer
-/// connection (size 1, and every in-memory test database). Readers therefore
-/// never block on the tier lock holding a connection: they take the connection,
-/// try the tier lock, and if a writer has it, release the connection, wait for
-/// the writer to finish, and start again.
-///
-/// The shared side of the tier lock is held only while `f` runs, not while
-/// queued for a connection. It used to be taken first, so every request parked
-/// behind the four reader connections was also holding up the next flush
-/// (finding F-08), and ingest latency was tied to the slowest dashboard query.
-///
-/// `f` also receives a [`ColdReads`], which builds the per-request file list
-/// that replaces the all-files `events_all` view. It is created here, after the
-/// shared tier lock is held, because a list made earlier can name files a
-/// compaction has since moved (see `query::scoped`).
+/// `f` also receives a [`ColdReads`], created here because a list of files made
+/// before the tier lock is held can name some that a compaction has since moved.
 fn execute_on_reader<T>(
     readers: &crate::storage::ReaderPool,
     tier_lock: &crate::storage::TierLock,
     storage: &crate::storage::parquet::ParquetStorage,
     deadline: &Deadline,
     started: tokio::sync::oneshot::Sender<()>,
-    f: impl FnOnce(&duckdb::Connection, ColdReads<'_>, &Deadline) -> Result<T, duckdb::Error>,
+    f: impl FnOnce(&duckdb::Connection, ColdReads<'_>) -> Result<T, duckdb::Error>,
 ) -> Result<T, duckdb::Error> {
-    let conn = readers.acquire();
-    let (guard, _tier) = loop {
-        let guard = conn.lock();
+    let (conn, _tier) = loop {
+        let conn = readers.acquire();
         if let Some(tier) = tier_lock.try_read() {
-            break (guard, tier);
+            break (conn, tier);
         }
-        drop(guard);
+        drop(conn);
         drop(tier_lock.read());
     };
-
-    deadline.arm(guard.interrupt_handle());
-    // The deadline runs from here, not from when the request arrived. The
-    // receiver is gone only if the watchdog was never started, which is fine.
+    deadline.arm(conn.interrupt_handle());
+    // The deadline runs from here, not from when the request arrived.
     let _ = started.send(());
-    let result = f(&guard, ColdReads::new(storage), deadline);
+    let result = f(&conn, ColdReads::new(storage));
     deadline.disarm();
     result
 }
 
 /// Run a blocking DuckDB query on a reader connection, under the concurrency cap.
 ///
-/// Every analytics endpoint goes through here, so the concurrency limit and the
-/// blocking-pool handoff apply uniformly. Previously the semaphore guarded only
-/// four of the thirteen endpoints, which meant it could not actually bound
-/// concurrent load.
+/// Every analytics endpoint goes through here, so the concurrency limit, the
+/// deadline and the blocking-pool handoff apply uniformly.
 ///
 /// The closure also gets a [`ColdReads`] to narrow its scope (or build a source)
 /// with. It is valid only inside the closure, which runs under the tier read
@@ -584,13 +610,9 @@ where
 ///
 /// # Waiting for a slot
 ///
-/// A dashboard load fires about 31 requests at once (ten summary panels and
-/// twenty breakdowns) against a cap of ten. The cap used to be enforced with
-/// `try_acquire`, so every request past the tenth answered `429` and its panel
-/// rendered an error on a cold cache. A request now waits for a slot for up to
-/// [`QueryLimits::queue_wait`]: waiting is cheap (an async task, no thread),
-/// the cap still bounds the work in flight, and `429` is reserved for genuine
-/// overload.
+/// There is one slot per reader connection (at most), so a request that has a slot
+/// also has a connection. It waits for one for up to [`QueryLimits::queue_wait`]
+/// as an async task, holding no thread, and answers `429` after that.
 ///
 /// # Deadline
 ///
@@ -610,47 +632,6 @@ where
     T: Send + 'static,
     F: FnOnce(&duckdb::Connection, ColdReads<'_>) -> Result<T, duckdb::Error> + Send + 'static,
 {
-    let RunningQuery {
-        deadline,
-        limits,
-        task,
-    } = start_query(state, limits, move |conn, cold, _| f(conn, cold)).await?;
-    let result = task
-        .await
-        .map_err(|e| ApiError::Internal(format!("Query task panicked: {e}")))?;
-    result.map_err(|e| {
-        if deadline.fired() {
-            deadline_error(limits.deadline)
-        } else {
-            classify_error(e)
-        }
-    })
-}
-
-/// A query that holds a slot and is running, or about to run, on the blocking pool.
-struct RunningQuery<T> {
-    deadline: Arc<Deadline>,
-    limits: QueryLimits,
-    task: tokio::task::JoinHandle<Result<T, duckdb::Error>>,
-}
-
-/// Wait for a slot, then start `f` on a reader connection under the tier lock,
-/// with the deadline watchdog running.
-///
-/// The slot is released by the blocking task when `f` returns, so a caller that
-/// drops the [`RunningQuery`] (a client that disconnected) does not free a slot
-/// whose query is still running.
-async fn start_query<T, F>(
-    state: &Arc<AppState>,
-    limits: QueryLimits,
-    f: F,
-) -> Result<RunningQuery<T>, ApiError>
-where
-    T: Send + 'static,
-    F: FnOnce(&duckdb::Connection, ColdReads<'_>, &Deadline) -> Result<T, duckdb::Error>
-        + Send
-        + 'static,
-{
     let permit = tokio::time::timeout(
         limits.queue_wait,
         Arc::clone(&state.query_semaphore).acquire_owned(),
@@ -665,52 +646,19 @@ where
 
     let deadline = Arc::new(Deadline::default());
     let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
-    let (finished_tx, mut finished_rx) = tokio::sync::oneshot::channel::<()>();
-
-    let watchdog = Arc::clone(&deadline);
-    tokio::spawn(async move {
-        // Never started (the task panicked or was refused): nothing to watch.
-        if started_rx.await.is_err() {
-            return;
-        }
-        // `finished_tx` is dropped when the blocking task ends, which resolves
-        // this receiver with an error; only a timeout means the query overran.
-        // The allowance is re-read after each wait: a streaming export credits
-        // the time it spent handing chunks to the client.
-        let began = tokio::time::Instant::now();
-        loop {
-            let allowed = limits.deadline + watchdog.credited();
-            let elapsed = began.elapsed();
-            if elapsed >= allowed {
-                break;
-            }
-            if tokio::time::timeout(allowed.saturating_sub(elapsed), &mut finished_rx)
-                .await
-                .is_ok()
-            {
-                return;
-            }
-        }
-        tracing::warn!(
-            deadline_secs = limits.deadline.as_secs_f32(),
-            "Analytics query exceeded its deadline; interrupting"
-        );
-        loop {
-            watchdog.interrupt();
-            if tokio::time::timeout(INTERRUPT_REPEAT, &mut finished_rx)
-                .await
-                .is_ok()
-            {
-                return;
-            }
-        }
-    });
+    let (finished_tx, finished_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(watch_deadline(
+        Arc::clone(&deadline),
+        limits.deadline,
+        started_rx,
+        finished_rx,
+    ));
 
     let readers = state.readers.clone();
     let tier_lock = state.tier_lock.clone();
     let storage = state.buffer.storage().clone();
     let task_deadline = Arc::clone(&deadline);
-    let task = tokio::task::spawn_blocking(move || {
+    let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let _finished = finished_tx;
         execute_on_reader(
@@ -721,18 +669,51 @@ where
             started_tx,
             f,
         )
-    });
-    Ok(RunningQuery {
-        deadline,
-        limits,
-        task,
     })
+    .await
+    .map_err(|e| ApiError::Internal(format!("Query task panicked: {e}")))?;
+    result.map_err(|e| {
+        if deadline.fired() {
+            deadline_error(limits.deadline)
+        } else {
+            classify_error(e)
+        }
+    })
+}
+
+/// Interrupt a statement that is still running `allowed` after it started.
+async fn watch_deadline(
+    deadline: Arc<Deadline>,
+    allowed: Duration,
+    started: tokio::sync::oneshot::Receiver<()>,
+    mut finished: tokio::sync::oneshot::Receiver<()>,
+) {
+    // Never started (the task panicked or was refused): nothing to watch.
+    if started.await.is_err() {
+        return;
+    }
+    // `finished` resolves, with an error, when the blocking task drops its end.
+    if tokio::time::timeout(allowed, &mut finished).await.is_ok() {
+        return;
+    }
+    tracing::warn!(
+        deadline_secs = allowed.as_secs_f32(),
+        "Analytics query exceeded its deadline; interrupting"
+    );
+    loop {
+        deadline.interrupt();
+        if tokio::time::timeout(INTERRUPT_REPEAT, &mut finished)
+            .await
+            .is_ok()
+        {
+            return;
+        }
+    }
 }
 
 /// The error for a statement that overran its deadline.
 ///
-/// A `400` because the request as posed is too expensive and the remedy is the
-/// caller's (a shorter range, fewer filters), and the status says so: 504.
+/// The remedy is the caller's: a shorter range or fewer filters.
 fn deadline_error(deadline: Duration) -> ApiError {
     ApiError::QueryTimeout(format!(
         "The query did not finish within {} seconds. Try a shorter date range or fewer filters.",
@@ -747,7 +728,6 @@ const BEHAVIORAL_FUNCTIONS: &[&str] = &[
     "sequence_match",
     "sequence_count",
     "sequence_next_node",
-    "sessionize",
 ];
 
 /// Map a DuckDB error to the right HTTP error.
@@ -775,7 +755,7 @@ fn classify_error(err: duckdb::Error) -> ApiError {
 }
 
 /// Like [`cached_with`], for a report over a [`QueryScope`], reading only the
-/// files that scope can touch (F-06).
+/// files that scope can touch.
 ///
 /// The scope is narrowed inside the query, under the tier read lock, so the
 /// file list and the statement see the same set of files. `lookback_days` widens
@@ -799,10 +779,6 @@ where
 }
 
 /// Run a cached, JSON-serialisable query.
-///
-/// Caching now covers every read endpoint. It previously applied to two of
-/// them, so a dashboard load re-ran eleven uncached queries against the
-/// database on every refresh.
 ///
 /// The cache epoch is read before the query runs and checked on insert, so a
 /// result computed before a GDPR erasure cannot be cached after it.
@@ -837,12 +813,9 @@ fn behavioral_error(state: &AppState, feature: &str, err: ApiError) -> ApiError 
 ///
 /// With `round_timestamps` (enabled by `gdpr_mode`) every event is stored at
 /// the top of its hour. Sessions, funnels, sequences and flows depend on the
-/// order and spacing of events *inside* an hour, which that rounding destroys:
-/// every event in an hour is one tie, so no session can last more than zero
-/// seconds, a visit at 10:59 and one at 11:01 become two sessions, and the order
-/// of funnel steps is decided by tie-breaking rather than by what happened.
-/// The result is not a coarse version of the right answer but an unrelated
-/// number, and it used to be served with nothing to say so.
+/// order and spacing of events *inside* an hour, which rounding destroys. The
+/// result would not be a coarse version of the right answer but an unrelated
+/// number.
 ///
 /// Counts, breakdowns, time series and weekly retention are unaffected.
 fn require_exact_timestamps(state: &AppState, feature: &str) -> Result<(), ApiError> {
@@ -882,17 +855,14 @@ pub const SITE_ACTIVITY_DAYS: u64 = 30;
 /// }
 /// ```
 ///
-/// `sites` is what the endpoint always returned, the IDs, and `details` carries
-/// the same IDs in the same order with their event counts over the last 30 days.
-/// The order is `events_30d` descending, then `site_id`, so a dashboard that
-/// opens the first site opens the one with traffic rather than the first
-/// alphabetically; it used to be alphabetical.
+/// `sites` has the IDs; `details` has the same IDs in the same order with
+/// their event counts over the last 30 days. The order is `events_30d`
+/// descending, then `site_id`, so a dashboard that opens the first site opens
+/// the one with traffic.
 ///
-/// A site is listed if it has hot-tier rows, a Parquet partition on disk, or is
-/// in the configured allowlist. Sites are no longer discovered with a
-/// `SELECT DISTINCT` over `events_all`, which opened every Parquet file: the
-/// partition directories name the same sites, and the 30-day counts read only
-/// the files of the last 30 days.
+/// A site is listed if it has hot-tier rows, a Parquet partition on disk, or
+/// is in the configured allowlist. Only the files of the last 30 days are
+/// read.
 pub async fn list_sites(State(state): State<Arc<AppState>>) -> Result<impl IntoResponse, ApiError> {
     let configured = state.allowed_sites.clone();
     let storage = state.buffer.storage().clone();
@@ -901,57 +871,36 @@ pub async fn list_sites(State(state): State<Arc<AppState>>) -> Result<impl IntoR
     let first_day = today
         .checked_sub_days(chrono::Days::new(SITE_ACTIVITY_DAYS - 1))
         .unwrap_or(today);
-    let since = first_day.to_string();
-    let until = today.succ_opt().unwrap_or(today).to_string();
 
-    let counted = run_scoped(&state, move |conn, cold| {
+    let key = cache_key("sites", "", &[&today.to_string()]);
+    let Json(details) = cached_with(&state, key, move |conn, cold| {
         let source = cold.all_sites_source(first_day, today);
-        let mut counts = std::collections::BTreeMap::<String, u64>::new();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT site_id, COUNT(*) FROM {source} \
-             WHERE timestamp >= CAST(? AS TIMESTAMP) AND timestamp < CAST(? AS TIMESTAMP) \
-             GROUP BY site_id"
-        ))?;
-        let rows = stmt.query_map(duckdb::params![since, until], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
-        })?;
-        for row in rows {
-            let (site, n) = row?;
-            counts.insert(site, n);
-        }
         // Unflushed rows older than the window still make a site known.
-        let mut stmt = conn.prepare("SELECT DISTINCT site_id FROM events")?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-        for row in rows {
-            counts.entry(row?).or_insert(0);
+        let mut stmt = conn.prepare(&format!(
+            "SELECT site_id, COUNT(*) FILTER (WHERE timestamp >= CAST(? AS TIMESTAMP)) \
+             FROM {source} GROUP BY site_id"
+        ))?;
+        let mut counts: std::collections::BTreeMap<String, u64> = stmt
+            .query_map(duckdb::params![first_day.to_string()], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        for site in storage.known_site_ids().into_iter().chain(configured) {
+            counts.entry(site).or_insert(0);
         }
-        Ok(counts)
+        let mut details: Vec<SiteActivity> = counts
+            .into_iter()
+            .map(|(site_id, events_30d)| SiteActivity {
+                site_id,
+                events_30d,
+            })
+            .collect();
+        // Stable, so sites with equal counts stay in name order.
+        details.sort_by_key(|site| std::cmp::Reverse(site.events_30d));
+        Ok(details)
     })
-    .await
-    // Disk is also the fallback if the files cannot be queried.
-    .unwrap_or_else(|e| {
-        tracing::warn!(error = %e, "Could not count recent events per site; listing sites without counts");
-        std::collections::BTreeMap::new()
-    });
-
-    let mut counts = counted;
-    for site in storage.known_site_ids().into_iter().chain(configured) {
-        counts.entry(site).or_insert(0);
-    }
-    let mut details: Vec<SiteActivity> = counts
-        .into_iter()
-        .map(|(site_id, events_30d)| SiteActivity {
-            site_id,
-            events_30d,
-        })
-        .collect();
-    details.sort_by(|a, b| {
-        b.events_30d
-            .cmp(&a.events_30d)
-            .then_with(|| a.site_id.cmp(&b.site_id))
-    });
+    .await?;
     let sites: Vec<&str> = details.iter().map(|d| d.site_id.as_str()).collect();
-
     Ok(Json(
         serde_json::json!({ "sites": sites, "details": details }),
     ))
@@ -999,12 +948,7 @@ pub async fn get_main_stats(
     let key = cache_key(
         "main",
         &params.site_id,
-        &[
-            &range.start,
-            &range.end,
-            &filter_key,
-            compare.map_or("none", Compare::slug),
-        ],
+        &[&range.start, &range.end, &filter_key],
     );
     // Session figures computed from hour-rounded timestamps are artefacts of the
     // rounding; they are reported as unavailable instead.
@@ -1013,19 +957,18 @@ pub async fn get_main_stats(
         main_metrics(conn, scope, with_sessions)
     })
     .await?;
-    if !current.behavioral_available {
-        current.sessions_unavailable_reason = Some(
-            if state.round_timestamps {
-                "timestamps_rounded"
-            } else {
-                "extension_missing"
-            }
-            .to_string(),
-        );
+    if !current.sessions_available {
+        current.sessions_unavailable_reason = Some("timestamps_rounded".to_string());
     }
 
+    // Half an hour into a day of rounded timestamps, "until now" yesterday could
+    // only mean one whole hour against half of one. No comparison is better than a
+    // false collapse; over several days an hour does not matter.
+    let now = chrono::Utc::now().naive_utc();
+    let compare =
+        compare.filter(|_| !(state.round_timestamps && range.days == 1 && range.holds(now)));
     if let Some(mode) = compare {
-        let previous = range.compared_with(mode)?;
+        let previous = range.compared_with(mode)?.elapsed_as_of(&range, now);
         // The comparison is cached under its own window, so switching a
         // dashboard between "previous period" and "year over year" reuses
         // whatever either has already computed.
@@ -1035,7 +978,7 @@ pub async fn get_main_stats(
         let previous_key = cache_key(
             "main",
             &params.site_id,
-            &[&previous.start, &previous.end, &filter_key, "none"],
+            &[&previous.start, &previous.end, &filter_key],
         );
         let Json(baseline) = cached_scoped(
             &state,
@@ -1077,7 +1020,6 @@ pub async fn get_sessions(
         metrics::query_session_metrics(conn, scope)
     })
     .await
-    .map_err(|e| behavioral_error(&state, "Session metrics", e))
 }
 
 /// GET /api/stats/timeseries — bucketed visitor and pageview counts.
@@ -1129,11 +1071,8 @@ pub async fn get_breakdown(
         ))
     })?;
 
-    if dim.requires_behavioral() {
+    if dim.is_session_level() {
         require_exact_timestamps(&state, "Entry and exit page reports")?;
-        if !state.behavioral.is_loaded() {
-            return Err(ApiError::behavioral_required("Entry and exit page reports"));
-        }
     }
 
     let filters = parse_filters(params.filters.as_deref().unwrap_or_default())?;
@@ -1164,17 +1103,22 @@ pub async fn get_realtime(
     ApiQuery(params): ApiQuery<StatsParams>,
 ) -> Result<Json<realtime::RealtimeSnapshot>, ApiError> {
     validate_site_id(&params.site_id)?;
-    let site_id = params.site_id.clone();
     let window = state.realtime_window_minutes;
+    let rounded = state.round_timestamps;
     let filters = parse_filters(params.filters.as_deref().unwrap_or_default())?;
+    let scope = state.scope(&params.site_id, "", "").with_filters(filters);
     // Deliberately uncached: a cached "realtime" figure is not realtime.
     let snapshot = run_scoped(&state, move |conn, cold| {
-        // The instant is taken here, inside the query, as before: a request
-        // that queued must still report "the last N minutes" as of when it ran.
+        // The instant is taken here, inside the query: a request that queued must
+        // still report "the last N minutes" as of when it ran.
         let now = chrono::Utc::now().naive_utc();
-        let (from, to) = realtime::window_days(window, now);
-        let source = cold.source(&site_id, from, to);
-        realtime::query_realtime_from(conn, &source, &site_id, window, &filters, now)
+        let window = if rounded {
+            realtime::rounded_window_minutes(now)
+        } else {
+            window
+        };
+        let scope = cold.scope(realtime::window_scope(scope, window, now), 0);
+        realtime::query_realtime(conn, scope, window, now)
     })
     .await?;
     Ok(Json(snapshot))
@@ -1305,7 +1249,8 @@ pub async fn get_property_values(
             &range.start,
             &range.end,
             &params.key,
-            params.event.as_deref().unwrap_or("*"),
+            // Empty is refused above, so it cannot also be an event's name.
+            params.event.as_deref().unwrap_or(""),
             &filter_key,
         ],
     );
@@ -1340,6 +1285,17 @@ fn default_window() -> String {
     "1 day".to_string()
 }
 
+/// Stored values never contain control characters, and a NUL cannot be passed to
+/// DuckDB in a statement's text.
+fn reject_control_characters(value: &str, what: &str) -> Result<(), ApiError> {
+    if value.chars().any(char::is_control) {
+        return Err(ApiError::BadRequest(format!(
+            "{what} must not contain control characters"
+        )));
+    }
+    Ok(())
+}
+
 /// Turn a `page:` / `event:` step into a safe SQL boolean expression.
 ///
 /// # Errors
@@ -1347,6 +1303,7 @@ fn default_window() -> String {
 /// Returns a `BadRequest` for an unrecognised prefix or an out-of-range value.
 pub fn parse_funnel_step(step: &str) -> Result<String, ApiError> {
     let step = step.trim();
+    reject_control_characters(step, "A step")?;
     if let Some(path) = step.strip_prefix("page:") {
         if path.is_empty() || path.len() > 256 {
             return Err(ApiError::BadRequest("Invalid page path".to_string()));
@@ -1682,6 +1639,7 @@ pub async fn get_flow(
             "page must be 1-256 characters".to_string(),
         ));
     }
+    reject_control_characters(&params.page, "page")?;
     let direction = flow::Direction::from_slug(&params.direction).ok_or_else(|| {
         ApiError::BadRequest("direction must be 'forward' or 'backward'".to_string())
     })?;
@@ -1716,554 +1674,6 @@ pub async fn get_flow(
     .map_err(|e| behavioral_error(&state, "Flow analysis", e))
 }
 
-// ── Export ───────────────────────────────────────────────────────────────
-
-/// Parameters for the export endpoint.
-#[derive(Debug, Deserialize)]
-pub struct ExportParams {
-    pub site_id: String,
-    #[serde(default = "default_period")]
-    pub period: String,
-    pub start_date: Option<String>,
-    pub end_date: Option<String>,
-    /// `csv` (default) or `json`.
-    #[serde(default = "default_export_format")]
-    pub format: String,
-    /// `daily` (default) or `raw`.
-    #[serde(default = "default_export_kind")]
-    pub kind: String,
-    pub limit: Option<usize>,
-    /// Segment filters, e.g. `browsers==Chrome;countries!=US`.
-    pub filters: Option<String>,
-}
-
-fn default_export_format() -> String {
-    "csv".to_string()
-}
-
-fn default_export_kind() -> String {
-    "daily".to_string()
-}
-
-/// GET /api/stats/export — download analytics data.
-pub async fn get_export(
-    State(state): State<Arc<AppState>>,
-    ApiQuery(params): ApiQuery<ExportParams>,
-) -> Result<impl IntoResponse, ApiError> {
-    let common = StatsParams {
-        site_id: params.site_id.clone(),
-        period: params.period.clone(),
-        start_date: params.start_date.clone(),
-        end_date: params.end_date.clone(),
-        limit: params.limit,
-        filters: params.filters.clone(),
-        compare: None,
-    };
-    let range = common.validated()?;
-
-    let format = export::ExportFormat::from_slug(&params.format).ok_or_else(|| {
-        ApiError::BadRequest(format!(
-            "Invalid format: '{}'. Use 'csv' or 'json'.",
-            params.format
-        ))
-    })?;
-    let kind = export::ExportKind::from_slug(&params.kind).ok_or_else(|| {
-        ApiError::BadRequest(format!(
-            "Invalid kind: '{}'. Use 'daily' or 'raw'.",
-            params.kind
-        ))
-    })?;
-
-    // Exports are not cached — they are large and read once — so no cache key.
-    let filters = parse_filters(params.filters.as_deref().unwrap_or_default())?;
-    let scope = state
-        .scope(&params.site_id, &range.start, &range.end)
-        .with_filters(filters);
-
-    let (body, filename) = match kind {
-        // The only export that can be large, so the only one that streams.
-        export::ExportKind::Raw => {
-            let limit = common.limit_or(DEFAULT_EXPORT_LIMIT, export::MAX_RAW_ROWS)?;
-            (
-                stream_raw_export(&state, scope, limit, format).await?,
-                "mallard-events",
-            )
-        }
-        export::ExportKind::Daily => {
-            let rows = run_scoped(&state, move |conn, cold| {
-                export::query_daily_export(conn, &cold.scope(scope, 0))
-            })
-            .await?;
-            let text = match format {
-                export::ExportFormat::Csv => export::daily_to_csv(&rows),
-                export::ExportFormat::Json => {
-                    serde_json::to_string(&rows).unwrap_or_else(|_| "[]".to_string())
-                }
-            };
-            (Body::from(text), "mallard-daily")
-        }
-    };
-
-    let disposition = format!(
-        "attachment; filename=\"{filename}-{}.{}\"",
-        range.start,
-        format.extension()
-    );
-    let disposition = HeaderValue::from_str(&disposition)
-        .unwrap_or_else(|_| HeaderValue::from_static("attachment"));
-
-    Ok((
-        [
-            (
-                header::CONTENT_TYPE,
-                HeaderValue::from_static(format.content_type()),
-            ),
-            (header::CONTENT_DISPOSITION, disposition),
-        ],
-        body,
-    ))
-}
-
-// ── Streaming raw export ─────────────────────────────────────────────────
-
-/// Chunks queued between the query thread and the socket.
-///
-/// Two lets the thread produce the next chunk while the previous one is being
-/// written, and no more: the point of the channel is back-pressure, so memory
-/// stays at a few chunks however many rows match (S-12).
-const EXPORT_CHANNEL_DEPTH: usize = 2;
-
-/// Longest a raw export may hold its reader connection and the tier read lock.
-///
-/// A streaming export keeps its statement open for as long as the client takes
-/// to read. A flush or compaction needs the exclusive tier lock and, while one
-/// waits, every new query waits behind it, so a slow download stalls the whole
-/// dashboard for as long as it lasts. A fast client finishes a million rows in
-/// well under a minute; one that trickles must not hold the lock indefinitely, so
-/// the export is cut off, as a truncated body and not a clean end, after this
-/// long. Two minutes bounds the stall; a client that needs more can ask for
-/// fewer rows (`limit`) or a shorter range.
-const EXPORT_MAX_DURATION: Duration = Duration::from_secs(120);
-
-/// The response body of a streaming export.
-///
-/// Chunks arrive from the query thread through a bounded channel. The channel
-/// closing normally is the end of the file; it closing with `failed` set is an
-/// error, and has to be reported as one: a body that simply ends looks complete
-/// to the client, which would save a truncated export as if it were whole.
-struct ExportStream {
-    first: Option<Bytes>,
-    rx: tokio::sync::mpsc::Receiver<Result<Bytes, ApiError>>,
-    failed: Arc<AtomicBool>,
-}
-
-impl futures_core::Stream for ExportStream {
-    type Item = Result<Bytes, std::io::Error>;
-
-    fn poll_next(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Self::Item>> {
-        use std::task::Poll;
-        let this = self.get_mut();
-        if let Some(first) = this.first.take() {
-            return Poll::Ready(Some(Ok(first)));
-        }
-        match this.rx.poll_recv(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Some(Ok(chunk))) => Poll::Ready(Some(Ok(chunk))),
-            Poll::Ready(Some(Err(e))) => {
-                Poll::Ready(Some(Err(std::io::Error::other(e.to_string()))))
-            }
-            Poll::Ready(None) => {
-                if this.failed.swap(false, Ordering::SeqCst) {
-                    Poll::Ready(Some(Err(std::io::Error::other(
-                        "the export was aborted before it finished",
-                    ))))
-                } else {
-                    Poll::Ready(None)
-                }
-            }
-        }
-    }
-}
-
-/// Marks the export failed unless it is told it finished.
-///
-/// Every way out of the producer other than success (a query error, a stalled
-/// client, the time cap, a panic) leaves the flag set, so none can end the body
-/// as if it were complete.
-struct ExportCompletion {
-    failed: Arc<AtomicBool>,
-    finished: bool,
-}
-
-impl Drop for ExportCompletion {
-    fn drop(&mut self) {
-        if !self.finished {
-            self.failed.store(true, Ordering::SeqCst);
-        }
-    }
-}
-
-/// The query thread's half of a streaming export.
-struct ExportProducer {
-    tx: tokio::sync::mpsc::Sender<Result<Bytes, ApiError>>,
-    runtime: tokio::runtime::Handle,
-    limits: QueryLimits,
-    format: export::ExportFormat,
-    began: std::time::Instant,
-    /// Whether any output has been handed over, i.e. whether a status is still
-    /// possible.
-    sent_any: bool,
-    /// Set when the client left, stalled, or the time cap passed.
-    stopped: bool,
-}
-
-impl ExportProducer {
-    /// Hand one piece of the file to the response. False means stop.
-    fn send(&mut self, deadline: &Deadline, text: String) -> bool {
-        if text.is_empty() {
-            return true;
-        }
-        let waited = std::time::Instant::now();
-        let delivery = self.runtime.block_on(tokio::time::timeout(
-            self.limits.deadline,
-            self.tx.send(Ok(Bytes::from(text))),
-        ));
-        // Waiting for the client is not DuckDB running long.
-        deadline.credit(waited.elapsed());
-        match delivery {
-            Ok(Ok(())) => {
-                self.sent_any = true;
-                if self.began.elapsed() > EXPORT_MAX_DURATION {
-                    tracing::warn!(
-                        max_secs = EXPORT_MAX_DURATION.as_secs(),
-                        "Raw export exceeded its time cap; aborting"
-                    );
-                    self.stopped = true;
-                }
-            }
-            // The body was dropped: the client went away.
-            Ok(Err(_)) => self.stopped = true,
-            Err(_) => {
-                tracing::warn!(
-                    stall_secs = self.limits.deadline.as_secs(),
-                    "A raw export client stopped reading; aborting"
-                );
-                self.stopped = true;
-            }
-        }
-        !self.stopped
-    }
-
-    /// The text for one chunk of rows, with the file's opening on the first.
-    fn chunk(&self, rows: &[Vec<Option<String>>], first: bool) -> String {
-        let mut out = String::new();
-        match self.format {
-            export::ExportFormat::Csv => {
-                if first {
-                    out.push_str(&export::csv_header_line(export::RAW_COLUMNS));
-                }
-                out.push_str(&export::csv_rows(rows));
-            }
-            export::ExportFormat::Json => {
-                if first {
-                    out.push_str(export::JSON_STREAM_OPEN);
-                }
-                out.push_str(&export::raw_json_chunk(rows, first));
-            }
-        }
-        out
-    }
-
-    /// What closes the file after `delivered` rows. A file with no rows is still
-    /// a valid one: a header, or an empty array.
-    fn tail(&self, delivered: usize) -> String {
-        match (self.format, delivered) {
-            (export::ExportFormat::Csv, 0) => export::csv_header_line(export::RAW_COLUMNS),
-            (export::ExportFormat::Csv, _) => String::new(),
-            (export::ExportFormat::Json, 0) => {
-                format!("{}{}", export::JSON_STREAM_OPEN, export::JSON_STREAM_CLOSE)
-            }
-            (export::ExportFormat::Json, _) => export::JSON_STREAM_CLOSE.to_string(),
-        }
-    }
-
-    /// Run the export to the end, the client's departure, or a failure.
-    /// Returns whether the file was delivered whole.
-    fn run(
-        &mut self,
-        conn: &duckdb::Connection,
-        scope: &QueryScope,
-        limit: usize,
-        deadline: &Deadline,
-    ) -> bool {
-        let mut first = true;
-        let outcome =
-            export::stream_raw_export(conn, scope, limit, export::EXPORT_CHUNK_ROWS, |rows| {
-                let text = self.chunk(rows, first);
-                first = false;
-                self.send(deadline, text)
-            });
-        match outcome {
-            Ok(delivered) if !self.stopped => {
-                let tail = self.tail(delivered);
-                self.send(deadline, tail)
-            }
-            Ok(_) => false,
-            Err(err) => {
-                let api = if deadline.fired() {
-                    deadline_error(self.limits.deadline)
-                } else {
-                    classify_error(err)
-                };
-                if self.sent_any {
-                    tracing::error!(error = %api, "Raw export failed after it started; truncating");
-                    false
-                } else {
-                    // Nothing has been sent yet, so the failure can still be a
-                    // status instead of a broken body.
-                    let _ = self.runtime.block_on(self.tx.send(Err(api)));
-                    true
-                }
-            }
-        }
-    }
-}
-
-/// Stream a raw export: the query runs on a blocking thread and pushes chunks
-/// into a bounded channel that the response body drains.
-///
-/// - **Back-pressure.** The thread blocks when the channel is full, so a slow
-///   client slows the query instead of buffering the file in memory.
-/// - **Client disconnects.** hyper drops the body, which drops the receiver; the
-///   thread's next send fails, it stops, and its reader connection, the tier
-///   read lock and the concurrency slot are released with it. A thread blocked
-///   in a send is woken by the receiver closing.
-/// - **Errors.** The first chunk is awaited before any response is built, so a
-///   statement that fails to start (bad filter, deadline, no slot) still gets
-///   its proper status. After that the status is gone, and a failure ends the
-///   body with an error so the connection is aborted rather than finished.
-/// - **Limits.** The row cap is the caller's `limit`, as before. The query
-///   deadline bounds the time DuckDB spends executing; time spent waiting for
-///   the client is credited back, but a chunk the client will not take within
-///   the deadline aborts the export, and [`EXPORT_MAX_DURATION`] caps the whole.
-async fn stream_raw_export(
-    state: &Arc<AppState>,
-    scope: QueryScope,
-    limit: usize,
-    format: export::ExportFormat,
-) -> Result<Body, ApiError> {
-    let limits = state.query_limits;
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Bytes, ApiError>>(EXPORT_CHANNEL_DEPTH);
-    let failed = Arc::new(AtomicBool::new(false));
-
-    let mut producer = ExportProducer {
-        tx,
-        runtime: tokio::runtime::Handle::current(),
-        limits,
-        format,
-        began: std::time::Instant::now(),
-        sent_any: false,
-        stopped: false,
-    };
-    let producer_failed = Arc::clone(&failed);
-    let running = start_query(state, limits, move |conn, cold, deadline| {
-        let mut completion = ExportCompletion {
-            failed: producer_failed,
-            finished: false,
-        };
-        let scope = cold.scope(scope, 0);
-        completion.finished = producer.run(conn, &scope, limit, deadline);
-        Ok(())
-    })
-    .await?;
-    // The thread owns everything it needs; the body is the only way to cancel it.
-    drop(running);
-
-    match rx.recv().await {
-        Some(Ok(first)) => Ok(Body::from_stream(ExportStream {
-            first: Some(first),
-            rx,
-            failed,
-        })),
-        Some(Err(e)) => Err(e),
-        None => Err(ApiError::Internal(
-            "The export ended before producing any output".to_string(),
-        )),
-    }
-}
-
-// ── Parquet export ───────────────────────────────────────────────────────
-
-/// Parameters for the Parquet export endpoint.
-#[derive(Debug, Deserialize)]
-pub struct ParquetExportParams {
-    pub site_id: String,
-    #[serde(default = "default_period")]
-    pub period: String,
-    pub start_date: Option<String>,
-    pub end_date: Option<String>,
-}
-
-/// The response body of a Parquet export: the file, read in chunks.
-struct FileBody {
-    rx: tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>,
-}
-
-impl futures_core::Stream for FileBody {
-    type Item = Result<Bytes, std::io::Error>;
-
-    fn poll_next(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Self::Item>> {
-        self.rx.poll_recv(cx)
-    }
-}
-
-/// Stream `file` to the client, then delete it and free the export slot.
-///
-/// The reader is a task, so a client that stalls holds only the task and the
-/// slot, and [`EXPORT_MAX_DURATION`] ends it. `guard` and `busy` are released
-/// *before* the body can end (`tx` is dropped last), so a client that has read
-/// to the end can immediately ask for another export.
-fn stream_export_file(
-    mut file: tokio::fs::File,
-    guard: parquet_export::TempFile,
-    busy: parquet_export::ExportSlot,
-) -> FileBody {
-    let (tx, rx) =
-        tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(EXPORT_CHANNEL_DEPTH);
-    tokio::spawn(async move {
-        let copy = async {
-            use tokio::io::AsyncReadExt;
-            let mut buf = vec![0u8; 64 * 1024];
-            loop {
-                match file.read(&mut buf).await {
-                    Ok(0) => return,
-                    Ok(n) => {
-                        if tx
-                            .send(Ok(Bytes::copy_from_slice(&buf[..n])))
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                    Err(e) => {
-                        let _ = tx.send(Err(e)).await;
-                        return;
-                    }
-                }
-            }
-        };
-        let finished = tokio::time::timeout(EXPORT_MAX_DURATION, copy).await;
-        // The file is deleted and the slot freed *before* the body can end:
-        // `tx` is dropped last, so a client that has read to the end can
-        // immediately ask for another export.
-        drop(guard);
-        drop(busy);
-        if finished.is_err() {
-            tracing::warn!("A Parquet export download exceeded its time cap; aborting");
-            let _ = tx
-                .send(Err(std::io::Error::other("the export download timed out")))
-                .await;
-        }
-    });
-    FileBody { rx }
-}
-
-/// GET /api/admin/export/parquet — one site and date range as a Parquet file.
-///
-/// Admin scope. `visitor_id` is not in the file (see
-/// [`parquet_export`]); the schema is documented in
-/// `docs/src/exporting-parquet.md`. The file is written to
-/// `<data_dir>/exports` under the shared tier read lock, which is released
-/// before the download starts, then streamed and deleted. A range with more
-/// than [`parquet_export::MAX_ROWS`] rows is a `400`, not a truncated file.
-pub async fn export_parquet(
-    State(state): State<Arc<AppState>>,
-    ApiQuery(params): ApiQuery<ParquetExportParams>,
-) -> Result<impl IntoResponse, ApiError> {
-    let range = StatsParams {
-        site_id: params.site_id.clone(),
-        period: params.period.clone(),
-        start_date: params.start_date.clone(),
-        end_date: params.end_date.clone(),
-        limit: None,
-        filters: None,
-        compare: None,
-    }
-    .validated()?;
-
-    let busy = parquet_export::ExportSlot::try_claim(&state.data_dir).ok_or_else(|| {
-        ApiError::TooManyRequests(
-            "Another Parquet export is running. Please retry when it has finished.".to_string(),
-        )
-    })?;
-
-    let data_dir = state.data_dir.clone();
-    let path = tokio::task::spawn_blocking(move || parquet_export::new_export_path(&data_dir))
-        .await
-        .map_err(|e| ApiError::Internal(format!("Export task panicked: {e}")))?
-        .map_err(|e| ApiError::Internal(format!("Could not prepare the exports directory: {e}")))?;
-    // From here the file is removed however this request ends.
-    let guard = parquet_export::TempFile(path.clone());
-
-    let scope = state.scope(&params.site_id, &range.start, &range.end);
-    let dest = path.clone();
-    let outcome = run_scoped(&state, move |conn, cold| {
-        parquet_export::write_parquet(conn, &cold.scope(scope, 0), &dest, parquet_export::MAX_ROWS)
-    })
-    .await?;
-    let rows = match outcome {
-        parquet_export::Outcome::Written { rows } => rows,
-        parquet_export::Outcome::TooManyRows => {
-            return Err(ApiError::BadRequest(format!(
-                "More than {} events match; choose a shorter date range.",
-                parquet_export::MAX_ROWS
-            )));
-        }
-    };
-
-    let file = tokio::fs::File::open(&path)
-        .await
-        .map_err(|e| ApiError::Internal(format!("Could not open the export file: {e}")))?;
-    let length = file
-        .metadata()
-        .await
-        .map_err(|e| ApiError::Internal(format!("Could not size the export file: {e}")))?
-        .len();
-
-    let body = stream_export_file(file, guard, busy);
-
-    let filename = format!(
-        "mallard-events-{}-{}.parquet",
-        params.site_id,
-        range.start.split(' ').next().unwrap_or(&range.start)
-    );
-    let disposition = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\""))
-        .unwrap_or_else(|_| HeaderValue::from_static("attachment"));
-    Ok((
-        [
-            (
-                header::CONTENT_TYPE,
-                HeaderValue::from_static(parquet_export::CONTENT_TYPE),
-            ),
-            (header::CONTENT_DISPOSITION, disposition),
-            (header::CONTENT_LENGTH, HeaderValue::from(length)),
-            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
-            (
-                axum::http::HeaderName::from_static("x-mallard-rows"),
-                HeaderValue::from(rows),
-            ),
-        ],
-        Body::from_stream(body),
-    ))
-}
-
 // ── GDPR erasure ─────────────────────────────────────────────────────────
 
 /// Parameters for the erasure endpoint.
@@ -2289,6 +1699,13 @@ fn erase_site_range(
     let start_str = start_date.format("%Y-%m-%d").to_string();
     let end_str = end_date.format("%Y-%m-%d").to_string();
     let writer = state.buffer.conn();
+
+    // Events still in memory belong to the range too. If they cannot be brought
+    // under the DELETE the erasure has not happened, and must not say it has.
+    state
+        .buffer
+        .commit()
+        .map_err(|e| ApiError::Internal(format!("Could not commit events to erase: {e}")))?;
 
     // Between the hot-table delete and the partition removal the two tiers
     // disagree; no query may observe that.
@@ -2332,6 +1749,22 @@ fn erase_site_range(
     crate::storage::schema::setup_query_view(&writer.lock(), &state.events_dir)
         .map_err(ApiError::DatabaseError)?;
 
+    // Here rather than in the handler: the erasure runs to its end even if the
+    // client disconnects or the request times out, and so must these.
+    state.query_cache.invalidate_site(site_id);
+    for (date, error) in &report.failed {
+        tracing::error!(site_id, date, error = %error, "GDPR erasure could not remove a partition");
+    }
+    tracing::warn!(
+        site_id,
+        start_date = start_str,
+        end_date = end_str,
+        db_records_deleted = db_count,
+        parquet_partitions_deleted = report.removed,
+        partitions_remaining = report.failed.len(),
+        "GDPR erasure finished"
+    );
+
     Ok((db_count, report))
 }
 
@@ -2368,25 +1801,6 @@ pub async fn gdpr_erase(
         )));
     }
 
-    // Events already buffered for the erased range would otherwise be written
-    // out by the next flush, minutes after the erasure reported success.
-    // Flushing first brings them into the hot table so the DELETE below covers
-    // them. A flush failure is not fatal — the erasure still removes everything
-    // that reached storage — but it is reported, because it means some events
-    // may survive.
-    {
-        let flush_state = Arc::clone(&state);
-        match tokio::task::spawn_blocking(move || flush_state.buffer.flush()).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => tracing::error!(
-                error = %e,
-                "Could not flush buffered events before erasure; events buffered for \
-                 the erased range may survive it"
-            ),
-            Err(e) => tracing::error!(error = %e, "Flush task panicked before erasure"),
-        }
-    }
-
     let (db_records_deleted, report) = {
         let state = Arc::clone(&state);
         let site_id = params.site_id.clone();
@@ -2397,9 +1811,6 @@ pub async fn gdpr_erase(
         .map_err(|e| ApiError::Internal(format!("Erasure task panicked: {e}")))??
     };
 
-    // Without this the dashboard would keep serving erased data from cache.
-    state.query_cache.invalidate_site(&params.site_id);
-
     let parquet_partitions_deleted = report.removed;
     if !report.failed.is_empty() {
         let failed: Vec<&str> = report
@@ -2407,9 +1818,6 @@ pub async fn gdpr_erase(
             .iter()
             .map(|(date, _)| date.as_str())
             .collect();
-        for (date, error) in &report.failed {
-            tracing::error!(site_id = %params.site_id, date = %date, error = %error, "GDPR erasure could not remove a partition");
-        }
         // 500, not 200: the request asked for the data to be gone and some of it
         // is not. The caller must retry; the body says which dates remain.
         return Ok((
@@ -2425,15 +1833,6 @@ pub async fn gdpr_erase(
             })),
         ));
     }
-
-    tracing::warn!(
-        site_id = %params.site_id,
-        start_date = %params.start_date,
-        end_date = %params.end_date,
-        db_records_deleted,
-        parquet_partitions_deleted,
-        "GDPR erasure completed"
-    );
 
     Ok((
         StatusCode::OK,
@@ -2497,6 +1896,81 @@ mod tests {
             previous.days, current.days,
             "a calendar-year shift would change the span across a leap year"
         );
+    }
+
+    #[test]
+    fn test_a_comparison_stops_where_today_has_got_to() {
+        let at = |text: &str| crate::query::parse_bound(text).unwrap();
+        let range = |start: &str, end: &str, days| DateRange {
+            start: start.to_string(),
+            end: end.to_string(),
+            days,
+        };
+        let against = |current: &DateRange, now: &str| {
+            let earlier = current.compared_with(Compare::PreviousPeriod).unwrap();
+            let cut = earlier.elapsed_as_of(current, at(now));
+            (cut.start.clone(), cut.end.clone(), cut.inclusive_end())
+        };
+        let text = |a: &str, b: &str, c: &str| (a.to_string(), b.to_string(), c.to_string());
+
+        let today = range("2024-03-10", "2024-03-11", 1);
+        assert_eq!(
+            against(&today, "2024-03-10 09:30:00"),
+            text("2024-03-09", "2024-03-09 09:30:00", "2024-03-09")
+        );
+        let week = range("2024-03-04", "2024-03-11", 7);
+        assert_eq!(
+            against(&week, "2024-03-10 09:30:00"),
+            text("2024-02-26", "2024-03-03 09:30:00", "2024-03-03")
+        );
+        assert!(today.holds(at("2024-03-10 00:00:00")));
+        assert!(!today.holds(at("2024-03-11 00:00:00")));
+        // A range that is over compares whole.
+        assert_eq!(
+            against(&week, "2024-03-11 00:00:00"),
+            text("2024-02-26", "2024-03-04", "2024-03-03")
+        );
+    }
+
+    #[test]
+    fn test_any_stored_value_can_be_filtered_on() {
+        for value in [
+            "/a;b",
+            "/p!=q",
+            "/x;countries==US",
+            "/caf%C3%A9",
+            "/100%25;%3B",
+            "a=b!",
+            "100%",
+        ] {
+            let filters = vec![Filter {
+                dimension: breakdowns::Dimension::Page,
+                negated: false,
+                value: value.to_string(),
+            }];
+            let text = render_filters(&filters);
+            assert_eq!(parse_filters(&text).unwrap(), filters, "{text}");
+        }
+        // Written before values were escaped.
+        assert_eq!(
+            parse_filters("pages==/caf%C3%A9").unwrap()[0].value,
+            "/caf%C3%A9"
+        );
+        // One odd value and two filters are different segments.
+        let one = parse_filters("pages==/x%3Bcountries%3D%3DUS").unwrap();
+        let two = parse_filters("pages==/x;countries==US").unwrap();
+        assert_ne!(filters_cache_key(&one), filters_cache_key(&two));
+    }
+
+    #[test]
+    fn test_input_the_database_would_choke_on_is_refused() {
+        assert!(parse_funnel_step("page:/a\0").is_err());
+        for date in ["9999-12-31", "+12000-01-01", "0001-01-01"] {
+            assert!(parse_date(date, "end_date").is_err(), "{date}");
+        }
+        for key in ["a..b", ".a", "a."] {
+            assert!(!events::is_valid_property_key(key), "{key}");
+        }
     }
 
     #[test]
@@ -2722,7 +2196,7 @@ mod tests {
 
     #[test]
     fn test_n_day_periods_span_exactly_n_days_including_today() {
-        // Regression (S-09): `7d` started seven days back and so covered eight
+        // Regression: `7d` started seven days back and so covered eight
         // calendar days (30d: 31, 12mo: 366) under an N-day label.
         let r = on("7d", "2024-03-10");
         assert_eq!(
@@ -2770,7 +2244,7 @@ mod tests {
 
     #[test]
     fn test_a_lone_start_or_end_date_is_rejected_not_ignored() {
-        // Regression (S-09): with only one bound the range silently fell back to
+        // Regression: with only one bound the range silently fell back to
         // the default period.
         for (start, end) in [(Some("2024-01-01"), None), (None, Some("2024-01-31"))] {
             let p = StatsParams {
@@ -2927,7 +2401,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_a_cold_dashboard_load_is_queued_not_rejected() {
-        // Regression (S-01): the dashboard fires ~31 requests at once against a
+        // Regression: the dashboard fires ~31 requests at once against a
         // default cap of 10, and `try_acquire` answered 429 to everything past
         // the tenth. With default settings and default limits all of them must
         // be served.
@@ -2975,7 +2449,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_a_runaway_statement_is_interrupted_and_the_reader_survives() {
-        // F-08, reader side: no deadline existed, so one pathological query held
+        // no deadline existed, so one pathological query held
         // a reader, a concurrency slot and the tier read lock indefinitely.
         let state = state_with_permits(2);
         let started = Instant::now();
@@ -3021,17 +2495,17 @@ mod tests {
 
     #[tokio::test]
     async fn test_a_request_waiting_for_a_connection_does_not_block_a_flush() {
-        // Regression (F-08): the tier read lock was taken before the wait for a
+        // Regression: the tier read lock was taken before the wait for a
         // reader connection, so every request parked behind a busy pool held a
         // read lock, and the writer-fair lock then queued the next flush behind
         // all of them. Here the only connection is busy; a request parks on it;
         // the exclusive lock must still be available immediately.
         let state = state_with_permits(4);
-        let conn = state.readers.acquire();
+        let readers = state.readers.clone();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
         let holder = std::thread::spawn(move || {
-            let _guard = conn.lock();
+            let _busy = readers.acquire();
             held_tx.send(()).expect("test channel");
             let _ = release_rx.recv_timeout(Duration::from_secs(10));
         });
@@ -3066,7 +2540,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_readers_sharing_the_writer_connection_cannot_deadlock_with_a_flush() {
-        // A flush takes the tier lock and then the connection (L28). When the
+        // A flush takes the tier lock and then the connection. When the
         // pool shares the writer connection, a reader that took the connection
         // first and then blocked on the tier lock would deadlock with it.
         let state = state_with_permits(8);
@@ -3111,7 +2585,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_a_result_computed_before_an_erasure_is_not_cached_after_it() {
-        // Regression (S-10), end to end through `cached_with`.
+        // Regression, end to end through `cached_with`.
         let state = crate::test_support::state_builder()
             .cache_ttl_secs(60)
             .build_state();

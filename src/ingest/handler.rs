@@ -1,12 +1,14 @@
 use crate::api::auth::{ApiKeyStore, LoginAttemptTracker, SessionStore};
 use crate::ingest::buffer::{Event, EventBuffer};
 use crate::ingest::geoip::GeoIpReader;
+use crate::ingest::referrer;
 use crate::ingest::useragent::{self, ClientHints};
 use crate::ingest::visitor_id;
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Timelike, Utc};
 use serde::Deserialize;
 use std::future::Future;
@@ -99,9 +101,8 @@ pub struct EventPayload {
 ///
 /// Every field is optional and lenient. The pixel answers with a GIF whatever
 /// the query says, because it is embedded in HTML email and `<img>` tags where
-/// an error response is a broken-image icon. A missing `d` or `u`, or a
-/// non-numeric `w`, used to fail the extractor with a text 400 before the
-/// handler ran; now such a request is simply not recorded.
+/// an error response is a broken-image icon. A request that names no site or
+/// page is simply not recorded.
 #[derive(Debug, Default, Deserialize)]
 pub struct PixelParams {
     #[serde(rename = "d", default)]
@@ -149,7 +150,7 @@ pub struct AppState {
     /// Shared by every analytics query so no read observes a partially applied
     /// flush, compaction or erasure. See [`TierLock`](crate::storage::TierLock).
     pub tier_lock: crate::storage::TierLock,
-    pub secret: String,
+    pub salts: visitor_id::Salts,
     pub allowed_sites: Vec<String>,
     pub geoip: GeoIpReader,
     /// Optional hosting/datacenter traffic filter (off unless `asn_db_path` is set).
@@ -169,6 +170,7 @@ pub struct AppState {
     /// Per-client-IP ingest rate limiter.
     pub ip_rate_limiter: crate::ingest::ratelimit::RateLimiter,
     pub login_attempt_tracker: LoginAttemptTracker,
+    pub health: crate::server::HealthCheck,
     /// Request counts and latency, exported through `/metrics`.
     pub http_metrics: Arc<crate::server::HttpMetrics>,
     pub events_ingested_total: Arc<AtomicU64>,
@@ -229,6 +231,7 @@ impl AppState {
     pub fn scope(&self, site_id: &str, start: &str, end: &str) -> crate::query::QueryScope {
         crate::query::QueryScope::new(site_id, start, end, self.session_window.clone())
             .with_cut_events(crate::query::segment_cuts_events())
+            .with_rounded_timestamps(self.round_timestamps)
     }
 }
 
@@ -319,14 +322,12 @@ pub fn client_ip(state: &AppState, headers: &HeaderMap, peer: Option<SocketAddr>
 /// reachable server: trusting them unconditionally let any client choose its own
 /// visitor ID, geolocation and rate-limit bucket.
 ///
-/// When they are trusted, `trusted_proxy_hops` says how many reverse proxies sit
-/// in front of the server, and the entry that many places from the **right** of
-/// `X-Forwarded-For` is the client. Every proxy appends the address it received
-/// the connection from, so entries to the right of the client were written by
-/// infrastructure the operator controls and entries to its left were written by
-/// the client. The old rule took the leftmost entry, which is only correct for
-/// a proxy that overwrites the header: behind one that appends (the nginx
-/// `$proxy_add_x_forwarded_for` idiom) the client chose its own address.
+/// When they are trusted, `trusted_proxy_hops` says how many reverse proxies
+/// sit in front of the server, and the entry that many places from the
+/// **right** of `X-Forwarded-For` is the client. Every proxy appends the
+/// address it received the connection from, so entries to the right of the
+/// client were written by infrastructure the operator controls, and entries to
+/// its left by the client.
 ///
 /// A header with fewer entries than hops, or whose selected entry is not an
 /// address, did not traverse the proxies the operator described and is ignored
@@ -334,11 +335,8 @@ pub fn client_ip(state: &AppState, headers: &HeaderMap, peer: Option<SocketAddr>
 /// single value set by the proxy; it is consulted only when no
 /// `X-Forwarded-For` is present at all and exactly one proxy is configured.
 ///
-/// Falling back to the peer address also fixes a quieter problem. Without a
-/// proxy, neither header is present, and the old code returned the literal
-/// string `"unknown"` for every request — so every visitor sharing a
-/// User-Agent collapsed into a single visitor ID, and unique-visitor counts on
-/// non-proxied deployments were meaningless.
+/// Without a proxy neither header is present and the peer address is the
+/// client.
 pub fn resolve_client_ip(
     trust_proxy_headers: bool,
     trusted_proxy_hops: usize,
@@ -418,9 +416,7 @@ fn parse_forwarded_addr(raw: &str) -> Option<String> {
 
 /// Validate and enrich a payload into a storable [`Event`].
 ///
-/// Shared by the `POST` and pixel paths. Both previously carried their own copy
-/// of this logic — about 130 duplicated lines — so a privacy flag fixed in one
-/// silently did not apply to the other.
+/// Shared by the `POST` and pixel paths, so a privacy flag applies to both.
 ///
 /// # Errors
 ///
@@ -472,12 +468,14 @@ pub fn build_event(
 
     let ip = client_ip(state, headers, peer);
 
+    // The client's budget first: a request it refuses must not spend the site's,
+    // or one client could use up the allowance of every visitor to the site.
     // Keyed on the network (an IPv6 /64), not the exact address: one subscriber
     // owns a whole /64 and could otherwise take a fresh bucket per request.
-    if !state.rate_limiter.check(&payload.domain)
-        || !state
-            .ip_rate_limiter
-            .check(&crate::ingest::ratelimit::network_key(&ip))
+    if !state
+        .ip_rate_limiter
+        .check(&crate::ingest::ratelimit::network_key(&ip))
+        || !state.rate_limiter.check(&payload.domain)
     {
         return Err(RejectReason::RateLimited);
     }
@@ -504,11 +502,7 @@ pub fn build_event(
     let visitor_id = if state.suppress_visitor_id {
         uuid::Uuid::new_v4().to_string()
     } else {
-        let salt = visitor_id::rotating_salt(
-            &state.secret,
-            now.date_naive(),
-            state.visitor_salt_rotation_days,
-        );
+        let salt = state.salts.for_date(now.date_naive());
         visitor_id::generate_visitor_id(&payload.domain, &ip, user_agent, &salt)
     };
 
@@ -517,7 +511,7 @@ pub fn build_event(
     let referrer_source = payload
         .referrer
         .as_deref()
-        .and_then(extract_referrer_source);
+        .and_then(|r| referrer::source(r, &payload.domain));
 
     let geo = state.geoip.lookup(&ip);
     let (country_code, region, city) = match state.geoip_precision.as_str() {
@@ -601,20 +595,15 @@ pub fn build_event(
 }
 
 /// Buffer an event and update the ingest counter.
-async fn buffer_event(state: &Arc<AppState>, event: Event) -> StatusCode {
-    let state2 = Arc::clone(state);
-    match tokio::task::spawn_blocking(move || state2.buffer.push(event)).await {
-        Ok(Ok(_)) => {
+fn buffer_event(state: &AppState, event: Event) -> StatusCode {
+    match state.buffer.push(event) {
+        Ok(()) => {
             state.events_ingested_total.fetch_add(1, Ordering::Relaxed);
             StatusCode::ACCEPTED
         }
-        Ok(Err(e)) => {
+        Err(e) => {
             tracing::error!(error = %e, "Failed to buffer event");
             StatusCode::SERVICE_UNAVAILABLE
-        }
-        Err(e) => {
-            tracing::error!(error = %e, "Event buffer task panicked");
-            StatusCode::INTERNAL_SERVER_ERROR
         }
     }
 }
@@ -631,25 +620,33 @@ fn record_rejection(state: &AppState, reason: RejectReason) {
 }
 
 /// POST /api/event — the ingestion endpoint.
+///
+/// The body is JSON whatever its `Content-Type` says. The tracker labels it
+/// `text/plain` so that a cross-origin request needs no CORS preflight.
 pub async fn ingest_event(
     State(state): State<Arc<AppState>>,
     PeerAddr(peer): PeerAddr,
     headers: HeaderMap,
-    Json(payload): Json<EventPayload>,
-) -> impl IntoResponse {
+    body: Bytes,
+) -> Response {
+    let payload = match Json::<EventPayload>::from_bytes(&body) {
+        Ok(Json(payload)) => payload,
+        Err(rejection) => return rejection.into_response(),
+    };
     match build_event(&state, &headers, peer, &payload) {
-        Ok(event) => buffer_event(&state, event).await,
+        Ok(event) => buffer_event(&state, event),
         Err(reason) => {
             record_rejection(&state, reason);
             reason.status()
         }
     }
+    .into_response()
 }
 
 /// Process a pixel-tracker event. Failures are silent: the caller always
 /// returns the GIF regardless.
-pub async fn process_pixel_event(
-    state: &Arc<AppState>,
+pub fn process_pixel_event(
+    state: &AppState,
     headers: &HeaderMap,
     peer: Option<SocketAddr>,
     params: PixelParams,
@@ -660,7 +657,7 @@ pub async fn process_pixel_event(
     };
     match build_event(state, headers, peer, &payload) {
         Ok(event) => {
-            buffer_event(state, event).await;
+            buffer_event(state, event);
         }
         Err(reason) => record_rejection(state, reason),
     }
@@ -736,84 +733,6 @@ pub fn parse_utm_params(url: &str) -> UtmParams {
         }
     }
     utm
-}
-
-/// Known referrer hosts mapped to a display name.
-///
-/// Matched against the registrable-domain suffix rather than a substring:
-/// `contains("google")` also matched `not-google.example.com` and
-/// `google.phishing.example`, attributing hostile traffic to Google.
-const REFERRER_SOURCES: &[(&str, &str)] = &[
-    ("google.com", "Google"),
-    ("google.co.uk", "Google"),
-    ("news.google.com", "Google News"),
-    ("bing.com", "Bing"),
-    ("yahoo.com", "Yahoo"),
-    ("duckduckgo.com", "DuckDuckGo"),
-    ("ecosia.org", "Ecosia"),
-    ("startpage.com", "Startpage"),
-    ("brave.com", "Brave Search"),
-    ("t.co", "Twitter"),
-    ("twitter.com", "Twitter"),
-    ("x.com", "Twitter"),
-    ("facebook.com", "Facebook"),
-    ("fb.com", "Facebook"),
-    ("instagram.com", "Instagram"),
-    ("linkedin.com", "LinkedIn"),
-    ("lnkd.in", "LinkedIn"),
-    ("reddit.com", "Reddit"),
-    ("news.ycombinator.com", "Hacker News"),
-    ("github.com", "GitHub"),
-    ("gitlab.com", "GitLab"),
-    ("youtube.com", "YouTube"),
-    ("youtu.be", "YouTube"),
-    ("pinterest.com", "Pinterest"),
-    ("tiktok.com", "TikTok"),
-    ("mastodon.social", "Mastodon"),
-    ("bsky.app", "Bluesky"),
-    ("substack.com", "Substack"),
-    ("medium.com", "Medium"),
-    ("stackoverflow.com", "Stack Overflow"),
-    ("baidu.com", "Baidu"),
-    ("yandex.ru", "Yandex"),
-    ("naver.com", "Naver"),
-];
-
-/// Host portion of a referrer URL, lowercased and without `www.`.
-fn referrer_host(referrer: &str) -> Option<String> {
-    let host = referrer
-        .strip_prefix("https://")
-        .or_else(|| referrer.strip_prefix("http://"))
-        .unwrap_or(referrer)
-        .split('/')
-        .next()?
-        .split('@')
-        .next_back()?
-        .split(':')
-        .next()?
-        .trim()
-        .to_ascii_lowercase();
-    if host.is_empty() {
-        return None;
-    }
-    Some(host.strip_prefix("www.").unwrap_or(&host).to_string())
-}
-
-/// Map a referrer URL to a friendly source name, or the bare host.
-pub fn extract_referrer_source(referrer: &str) -> Option<String> {
-    if referrer.is_empty() {
-        return None;
-    }
-    let host = referrer_host(referrer)?;
-
-    for (domain, name) in REFERRER_SOURCES {
-        // Exact host, or a subdomain of it. A suffix match alone would let
-        // `evilgoogle.com` match `google.com`, so the boundary dot is required.
-        if host == *domain || host.ends_with(&format!(".{domain}")) {
-            return Some((*name).to_string());
-        }
-    }
-    Some(host)
 }
 
 /// Classify a device from its viewport width.
@@ -1259,7 +1178,7 @@ mod tests {
 
     #[test]
     fn test_client_ip_ignores_a_client_supplied_leftmost_forwarded_entry() {
-        // SI-01 regression: the documented nginx config uses
+        // the documented nginx config uses
         // `$proxy_add_x_forwarded_for`, which APPENDS the peer it saw to
         // whatever the client sent. The client chooses the leftmost entry, so
         // trusting it let any visitor pick its own visitor ID, GeoIP country
@@ -1278,7 +1197,7 @@ mod tests {
 
     #[test]
     fn test_per_ip_limit_cannot_be_dodged_by_rotating_within_an_ipv6_prefix() {
-        // SI-04 regression: a /64 is one subscriber, and keying on the full
+        // a /64 is one subscriber, and keying on the full
         // address gave each of its 2^64 addresses a fresh token bucket.
         let state = crate::test_support::state_builder()
             .rate_limit_per_ip(1)
@@ -1382,76 +1301,6 @@ mod tests {
     // ── Referrer classification ──────────────────────────────────────────
 
     #[test]
-    fn test_referrer_sources() {
-        let cases = [
-            ("https://www.google.com/search?q=test", "Google"),
-            ("https://t.co/abc", "Twitter"),
-            ("https://www.facebook.com/", "Facebook"),
-            ("https://www.reddit.com/r/rust", "Reddit"),
-            ("https://github.com/user/repo", "GitHub"),
-            ("https://www.linkedin.com/feed", "LinkedIn"),
-            ("https://duckduckgo.com/?q=test", "DuckDuckGo"),
-            ("https://news.ycombinator.com/item?id=1", "Hacker News"),
-            ("https://x.com/someone", "Twitter"),
-        ];
-        for (url, expected) in cases {
-            assert_eq!(
-                extract_referrer_source(url).as_deref(),
-                Some(expected),
-                "for {url}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_referrer_matching_requires_a_domain_boundary() {
-        // Regression: substring matching attributed these to Google/Facebook.
-        assert_eq!(
-            extract_referrer_source("https://notgoogle.com/x").as_deref(),
-            Some("notgoogle.com")
-        );
-        assert_eq!(
-            extract_referrer_source("https://google.com.phishing.example/x").as_deref(),
-            Some("google.com.phishing.example")
-        );
-        assert_eq!(
-            extract_referrer_source("https://myfacebook.io/").as_deref(),
-            Some("myfacebook.io")
-        );
-    }
-
-    #[test]
-    fn test_referrer_subdomains_are_attributed() {
-        assert_eq!(
-            extract_referrer_source("https://mail.google.com/").as_deref(),
-            Some("Google")
-        );
-    }
-
-    #[test]
-    fn test_referrer_unknown_host_is_normalised() {
-        assert_eq!(
-            extract_referrer_source("https://WWW.MyBlog.com/post").as_deref(),
-            Some("myblog.com")
-        );
-    }
-
-    #[test]
-    fn test_referrer_strips_port_and_userinfo() {
-        assert_eq!(
-            extract_referrer_source("https://user:pw@myblog.com:8443/post").as_deref(),
-            Some("myblog.com")
-        );
-    }
-
-    #[test]
-    fn test_extract_referrer_source_empty() {
-        assert_eq!(extract_referrer_source(""), None);
-    }
-
-    // ── Device classification ────────────────────────────────────────────
-
-    #[test]
     fn test_classify_device() {
         assert_eq!(classify_device(375), "mobile");
         assert_eq!(classify_device(768), "tablet");
@@ -1500,7 +1349,7 @@ mod tests {
 
     #[test]
     fn test_pathname_ignores_a_slash_inside_the_query() {
-        // SI-27 regression: `https://host?next=/a/b` has no path, but the slash
+        // `https://host?next=/a/b` has no path, but the slash
         // search ran before the query was removed and reported `/a/b`.
         assert_eq!(sanitize_pathname("https://host?next=/a/b"), "/");
         assert_eq!(sanitize_pathname("https://host#/a/b"), "/");

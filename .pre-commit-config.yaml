@@ -1,34 +1,29 @@
-# Optional local hooks: `pip install pre-commit && pre-commit install --hook-type pre-commit --hook-type pre-push`
+# Optional: `pip install pre-commit && pre-commit install -t pre-commit -t pre-push`
 #
-# Every hook is local and runs the same command CI does, so there is no third-party
-# hook repository to pin or trust. The fast checks run on commit; the slow ones
-# (clippy compiles the whole tree) run on push.
+# Local hooks only, running what CI runs: nothing third-party to pin or trust.
 repos:
   - repo: local
     hooks:
-      - id: cargo-fmt
+      - id: fmt
         name: cargo fmt --check
         entry: cargo fmt -- --check
         language: system
         types: [rust]
         pass_filenames: false
-
       - id: shellcheck
         name: shellcheck
         entry: shellcheck
         language: system
         types: [shell]
-
-      - id: js-syntax
-        name: node --check (tracker and dashboard)
-        entry: bash -c 'for f in tracking/script.js src/dashboard/assets/app.js; do node --check "$f" || exit 1; done'
+      - id: eslint
+        name: eslint (needs `npm ci` in tests/e2e)
+        entry: npm --prefix tests/e2e run lint
         language: system
-        files: ^(tracking/script\.js|src/dashboard/assets/.*\.js)$
+        files: ^(tracking|src/dashboard/assets)/.*\.js$
         pass_filenames: false
-
-      - id: cargo-clippy
-        name: cargo clippy -D warnings
-        entry: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - id: clippy
+        name: cargo lint
+        entry: cargo lint -- -D warnings
         language: system
         types: [rust]
         pass_filenames: false

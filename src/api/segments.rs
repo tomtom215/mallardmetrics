@@ -12,9 +12,8 @@
 
 use crate::api::errors::{ApiError, ApiJson, ApiQuery};
 use crate::api::persist::{JsonList, random_hex, storage_unwritable};
-use crate::api::stats::{parse_filters, validate_site_id};
+use crate::api::stats::{parse_filters, render_filters, validate_site_id};
 use crate::ingest::handler::AppState;
-use crate::query::Filter;
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -67,22 +66,6 @@ impl From<std::io::Error> for SegmentError {
     }
 }
 
-/// Render parsed filters in the form [`parse_filters`] reads.
-pub fn canonical_filters(filters: &[Filter]) -> String {
-    filters
-        .iter()
-        .map(|f| {
-            format!(
-                "{}{}{}",
-                f.dimension.slug(),
-                if f.negated { "!=" } else { "==" },
-                f.value
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(";")
-}
-
 /// Validate filter text for a segment and return it in canonical form.
 ///
 /// # Errors
@@ -106,7 +89,7 @@ pub fn validate_filters(raw: &str) -> Result<String, SegmentError> {
             filters.len()
         )));
     }
-    let canonical = canonical_filters(&filters);
+    let canonical = render_filters(&filters);
     if canonical.len() > MAX_FILTER_BYTES {
         return Err(SegmentError::Invalid(format!(
             "A segment's filters may total at most {MAX_FILTER_BYTES} bytes"
@@ -160,10 +143,14 @@ impl SegmentStore {
     }
 
     /// The store backed by `<data_dir>/segments.json`.
-    pub fn load(data_dir: &FsPath) -> Self {
-        Self {
-            list: JsonList::load(data_dir.join("segments.json"), "segments.json"),
-        }
+    ///
+    /// # Errors
+    ///
+    /// When the file exists but cannot be read.
+    pub fn load(data_dir: &FsPath) -> std::io::Result<Self> {
+        Ok(Self {
+            list: JsonList::load(data_dir.join("segments.json"))?,
+        })
     }
 
     /// Segments, optionally of one site, ordered by name.
@@ -312,7 +299,7 @@ fn respond(error: SegmentError, action: &str) -> Response {
     }
 }
 
-/// Run blocking store work off the async workers (LESSONS L19).
+/// Run blocking store work off the async workers.
 async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, SegmentError> + Send + 'static,
 ) -> Result<T, SegmentError> {
@@ -336,7 +323,7 @@ pub struct CreateSegment {
     pub filters: String,
 }
 
-/// Body of `PUT /api/segments/{id}`.
+/// Body of `POST /api/segments/{id}`.
 #[derive(Debug, Deserialize)]
 pub struct UpdateSegment {
     pub name: Option<String>,
@@ -382,7 +369,7 @@ pub async fn create_segment(
     }
 }
 
-/// PUT /api/segments/{id} — rename or re-filter a segment (admin).
+/// POST /api/segments/{id} — rename or re-filter a segment (admin).
 pub async fn update_segment(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -615,14 +602,15 @@ mod tests {
     fn test_persisted_across_a_restart() {
         let dir = tempfile::tempdir().unwrap();
         let a = SegmentStore::load(dir.path())
+            .unwrap()
             .create("a.com", "Germany", "countries==DE")
             .unwrap();
-        let again = SegmentStore::load(dir.path());
+        let again = SegmentStore::load(dir.path()).unwrap();
         assert_eq!(again.get(&a.id).unwrap(), a);
     }
 
     #[test]
-    fn test_canonical_filters_round_trip_for_awkward_values() {
+    fn test_rendered_filters_round_trip_for_awkward_values() {
         for raw in [
             "pages==/a==b",
             "pages!=/a!=b",

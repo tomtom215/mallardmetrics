@@ -75,8 +75,7 @@ impl ClientHints {
             .get("sec-ch-ua")
             .and_then(|v| v.to_str().ok())
             .filter(|v| v.len() <= MAX_HINT_HEADER_LEN)
-            .map(parse_brand_list)
-            .unwrap_or_default();
+            .map_or_default(parse_brand_list);
 
         let is_mobile = headers
             .get("sec-ch-ua-mobile")
@@ -185,8 +184,7 @@ fn parse_brand_list(raw: &str) -> Vec<(String, String)> {
         let version = parts
             .next()
             .and_then(|v| v.trim().strip_prefix("v="))
-            .map(sanitize_hint_version)
-            .unwrap_or_default();
+            .map_or_default(sanitize_hint_version);
         out.push(((*known).to_string(), version));
     }
     out
@@ -203,10 +201,8 @@ pub fn parse_user_agent_with_hints(ua: &str, hints: &ClientHints) -> ParsedUserA
         return ParsedUserAgent::default();
     }
 
-    // One lowercase allocation, reused by every check below. The previous
-    // implementation lowercased the string for bot detection and then re-scanned
-    // the original a further twenty-odd times for browser and OS matching — on
-    // the hottest path in the program.
+    // One lowercase allocation, reused by every bot check: this runs on every
+    // event.
     let lower = ua.to_ascii_lowercase();
 
     let mut parsed = ParsedUserAgent {
@@ -786,7 +782,7 @@ mod tests {
 
     #[test]
     fn test_hostile_client_hints_cannot_inject_labels_or_bulk() {
-        // SI-09 regression: brand, version and platform were stored as sent. A
+        // brand, version and platform were stored as sent. A
         // single request could carry a header-sized `browser` string (the body
         // limit does not cover headers), an arbitrary label in the browser
         // breakdown, or a spreadsheet formula for the CSV export.
@@ -852,7 +848,7 @@ mod tests {
         }
     }
 
-    // ── iOS wrappers, frozen versions, bot markers (SI-22) ───────────────
+    // ── iOS wrappers, frozen versions, bot markers ───────────────
 
     const CHROME_IOS: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_2 like Mac OS X) AppleWebKit/605.1.15 \
          (KHTML, like Gecko) CriOS/120.0.6099.119 Mobile/15E148 Safari/604.1";

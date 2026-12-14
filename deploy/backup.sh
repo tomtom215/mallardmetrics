@@ -14,9 +14,8 @@
 # find out when you restore it. The Parquet files are written atomically and
 # are safe to copy live; the DuckDB files are not.
 #
-# So the only consistent copies available without a change to Mallard are:
-#   * a copy taken while the process is stopped (this script), or
-#   * an in-process export (not available yet; see "Online backup" below).
+# While the server runs, use `POST /api/admin/backup` (docs/src/backup-restore.md)
+# instead: no downtime, but the snapshot lands inside the data directory.
 #
 # What it does
 #   1. takes an exclusive lock so two runs never overlap;
@@ -46,20 +45,20 @@
 # Put the backup directory on a DIFFERENT disk or, better, a different machine
 # (mount a remote share there, or sync <dest> off-site afterwards). A snapshot
 # beside the data protects against corruption, not against losing the disk. The
-# snapshots contain the admin password hash and API-key hashes (admin.json,
-# api_keys.json) and the visitor-ID secret (.secret), so they are written with
-# mode 700 and must be protected like the data directory itself.
+# snapshots are not encrypted. They contain the analytics data, the admin password
+# hash, API-key hashes and the .env beside the compose file with every secret, so
+# they are written with mode 700 and need the protection the data volume has.
+#
+# Left out: salt.json (restoring an old one would make expired visitor IDs
+# computable again), and the backups/ and exports/ directories.
 #
 # Restore
 #   docker compose -f deploy/docker-compose.production.yml stop mallard
-#   sudo rsync -a --delete /srv/mallard/backups/<snapshot>/ /srv/mallard/data/
+#   sudo rsync -a --delete --exclude /deploy.env --exclude /backups/ \
+#     /srv/mallard/backups/<snapshot>/ /srv/mallard/data/
+#   (on a new host, also: cp <snapshot>/deploy.env deploy/.env)
 #   sudo chown -R 65532:65532 /srv/mallard/data
 #   docker compose -f deploy/docker-compose.production.yml start mallard
-#
-# Online backup (requested, not yet implemented)
-#   An in-process `EXPORT DATABASE` / `COPY FROM DATABASE` triggered through an
-#   authenticated admin endpoint would remove the downtime. Until Mallard has
-#   one, this script is the supported method.
 # =============================================================================
 
 set -euo pipefail
@@ -67,6 +66,10 @@ umask 077
 
 DEPLOY_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# The same file compose reads, unless the environment already says.
+if [ -z "${MALLARD_DATA_HOST_DIR:-}" ] && [ -f "${DEPLOY_DIR}/.env" ]; then
+  MALLARD_DATA_HOST_DIR="$(sed -n 's/^MALLARD_DATA_HOST_DIR=//p' "${DEPLOY_DIR}/.env" | tail -n 1)"
+fi
 DATA_DIR="${MALLARD_DATA_HOST_DIR:-/srv/mallard/data}"
 DEST="${MALLARD_BACKUP_DIR:-/srv/mallard/backups}"
 KEEP="${MALLARD_BACKUP_KEEP:-14}"
@@ -74,6 +77,7 @@ COMPOSE_FILE="${MALLARD_COMPOSE_FILE:-${DEPLOY_DIR}/docker-compose.production.ym
 SERVICE="mallard"
 STOP_TIMEOUT=60          # seconds Docker waits for a graceful shutdown
 START_TIMEOUT=180        # seconds to wait for the container to report healthy
+SKIP=(--exclude /backups/ --exclude /exports/ --exclude /salt.json --exclude /deploy.env)
 
 log() { printf '%s mallard-backup: %s\n' "$(date -u +%FT%TZ)" "$*"; }
 die() { log "ERROR: $*" >&2; exit 1; }
@@ -163,15 +167,20 @@ STOPPED=1
 compose stop -t "$STOP_TIMEOUT" "$SERVICE" >/dev/null
 
 log "copying $DATA_DIR -> $FINAL${PREVIOUS:+ (hard-linking unchanged files from $PREVIOUS)}"
-rsync -a --delete ${PREVIOUS:+--link-dest="$PREVIOUS"} "${DATA_DIR%/}/" "$PARTIAL/"
+rsync -a --delete "${SKIP[@]}" ${PREVIOUS:+--link-dest="$PREVIOUS"} "${DATA_DIR%/}/" "$PARTIAL/"
 
 # A second, itemized dry run reports anything that still differs in size or
 # mtime. It must print nothing.
-DIFF="$(rsync -an --delete --itemize-changes "${DATA_DIR%/}/" "$PARTIAL/" | grep -v '^\.d' || true)"
+DIFF="$(rsync -an --delete "${SKIP[@]}" --itemize-changes "${DATA_DIR%/}/" "$PARTIAL/" | grep -v '^\.d' || true)"
 if [ -n "$DIFF" ]; then
   printf '%s\n' "$DIFF" | head -20 >&2
   die "the copy does not match the source; keeping the previous snapshots"
 fi
+
+# MALLARD_SECRET lives here, not in the data directory. Without it every visitor
+# of a restored instance is new.
+ENV_FILE="$(dirname "$COMPOSE_FILE")/.env"
+if [ -f "$ENV_FILE" ]; then install -m 600 "$ENV_FILE" "$PARTIAL/deploy.env"; fi
 
 mv "$PARTIAL" "$FINAL"
 ln -sfn "$FINAL" "${DEST}/latest"

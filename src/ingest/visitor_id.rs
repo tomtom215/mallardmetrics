@@ -1,11 +1,16 @@
+use crate::api::auth::{remove_stale_temp_files, write_private_file};
+use crate::api::persist::random_hex;
 use chrono::NaiveDate;
 use hmac::{Hmac, KeyInit, Mac};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use sha2::Sha256;
+use std::path::{Path, PathBuf};
 
 type HmacSha256 = Hmac<Sha256>;
 
 /// Fixed domain-separation label for salt derivation.
-const SALT_DOMAIN: &[u8] = b"mallard-metrics/salt/v2";
+const SALT_DOMAIN: &[u8] = b"mallard-metrics/salt/v3";
 
 /// Reference date for rotation-period arithmetic (the Unix epoch).
 ///
@@ -45,32 +50,127 @@ pub fn generate_visitor_id(site_id: &str, ip: &str, user_agent: &str, salt: &str
 
 /// Index of the salt period containing `date`, given a rotation length in days.
 ///
-/// Periods are aligned to the Unix epoch so that all instances sharing a secret
-/// and a rotation length agree on period boundaries.
+/// Periods are aligned to the Unix epoch, so their boundaries do not depend on
+/// when the server was started.
 pub fn salt_period(date: NaiveDate, rotation_days: u32) -> i64 {
     let days_since_epoch = (date - EPOCH).num_days();
     let rotation = i64::from(rotation_days.max(1));
     days_since_epoch.div_euclid(rotation)
 }
 
-/// Derives the salt for the period containing `date`.
+/// The salts visitor IDs are made with.
 ///
-/// The persistent secret is used as the HMAC *key* (rather than being embedded
-/// in the message), which is the conventional construction and means the
-/// secret's full entropy contributes as key material.
-pub fn rotating_salt(secret: &str, date: NaiveDate, rotation_days: u32) -> String {
-    let period = salt_period(date, rotation_days);
-    let mut mac =
-        HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
-    mac.update(SALT_DOMAIN);
-    mac.update(b"|");
-    mac.update(period.to_string().as_bytes());
-    hex::encode(mac.finalize().into_bytes())
+/// Each period's salt mixes the server's secret with random bytes that exist only
+/// while the period lasts: in memory and in `salt.json`, which the next period
+/// overwrites. Once they are gone nobody can recompute the period's IDs from an
+/// address and a User-Agent, not even with the secret. A salt derived from the
+/// secret alone could be derived again at any time.
+///
+/// `salt.json` is kept so that a restart does not split the day's visitors in two.
+pub struct Salts {
+    secret: String,
+    rotation_days: u32,
+    /// `None` keeps the random part in memory only, for tests.
+    path: Option<PathBuf>,
+    current: Mutex<Option<Current>>,
 }
 
-/// Convenience wrapper for the default daily rotation.
-pub fn daily_salt(secret: &str, date: NaiveDate) -> String {
-    rotating_salt(secret, date, 1)
+/// The period in progress, as stored.
+#[derive(Clone, Serialize, Deserialize)]
+struct Current {
+    rotation_days: u32,
+    period: i64,
+    random: String,
+}
+
+impl Salts {
+    /// Salts kept in memory only.
+    pub const fn in_memory(secret: String, rotation_days: u32) -> Self {
+        Self {
+            secret,
+            rotation_days,
+            path: None,
+            current: Mutex::new(None),
+        }
+    }
+
+    /// Salts persisted in `<data_dir>/salt.json`.
+    ///
+    /// A file that cannot be read or understood is ignored: the cost is that
+    /// visitors are counted afresh for the rest of the period.
+    pub fn load(secret: String, rotation_days: u32, data_dir: &Path) -> Self {
+        let path = data_dir.join("salt.json");
+        remove_stale_temp_files(&path);
+        let current = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        Self {
+            path: Some(path),
+            current: Mutex::new(current),
+            ..Self::in_memory(secret, rotation_days)
+        }
+    }
+
+    /// The salt for `date`. The first call in a period replaces the last one's.
+    ///
+    /// # Panics
+    ///
+    /// If the operating system cannot supply random bytes.
+    pub fn for_date(&self, date: NaiveDate) -> String {
+        let period = salt_period(date, self.rotation_days);
+        let mut current = self.current.lock();
+        let random = match &*current {
+            // One period ahead is a clock set back across the boundary, which must
+            // not discard a salt still in use. Further ahead, the clock was wrong
+            // when the salt was made, and keeping it would stop the rotation.
+            Some(c)
+                if c.rotation_days == self.rotation_days
+                    && (period..=period + 1).contains(&c.period) =>
+            {
+                c.random.clone()
+            }
+            previous => {
+                if previous
+                    .as_ref()
+                    .is_some_and(|c| c.rotation_days == self.rotation_days && c.period > period)
+                {
+                    tracing::warn!(
+                        "The visitor-ID salt is from the future, so the system clock has been \
+                         wrong. Replacing it; today's visitors are counted afresh"
+                    );
+                }
+                let random = random_hex(32).expect("the operating system supplies random bytes");
+                let next = Current {
+                    rotation_days: self.rotation_days,
+                    period,
+                    random: random.clone(),
+                };
+                self.store(&next);
+                *current = Some(next);
+                random
+            }
+        };
+        drop(current);
+        let mut mac = HmacSha256::new_from_slice(self.secret.as_bytes())
+            .expect("HMAC accepts any key length");
+        mac.update(SALT_DOMAIN);
+        mac.update(b"|");
+        mac.update(random.as_bytes());
+        hex::encode(mac.finalize().into_bytes())
+    }
+
+    fn store(&self, current: &Current) {
+        let Some(path) = &self.path else { return };
+        let written = serde_json::to_vec(current)
+            .map_err(std::io::Error::other)
+            .and_then(|json| write_private_file(path, &json));
+        if let Err(e) = written {
+            tracing::warn!(
+                path = %path.display(), error = %e,
+                "Could not store the visitor-ID salt; a restart will count today's visitors again"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -144,27 +244,65 @@ mod tests {
     }
 
     #[test]
-    fn test_daily_salt_deterministic() {
-        assert_eq!(
-            daily_salt("secret", d(2024, 1, 15)),
-            daily_salt("secret", d(2024, 1, 15))
+    fn test_a_salt_lasts_its_period_and_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = period_start(d(2024, 1, 15), 30);
+        let load = || Salts::load("secret".into(), 30, dir.path());
+        let salts = load();
+        let first = salts.for_date(start);
+        assert_eq!(salts.for_date(start + chrono::Days::new(29)), first);
+        assert_eq!(load().for_date(start + chrono::Days::new(1)), first);
+        assert_ne!(salts.for_date(start + chrono::Days::new(30)), first);
+    }
+
+    #[test]
+    fn test_an_ended_period_cannot_be_recomputed_even_with_the_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let salts = Salts::load("secret".into(), 1, dir.path());
+        let monday = salts.for_date(d(2024, 1, 15));
+        let stored = || std::fs::read_to_string(dir.path().join("salt.json")).unwrap();
+        let mondays_file = stored();
+        salts.for_date(d(2024, 1, 16));
+        assert_ne!(stored(), mondays_file, "overwritten, not appended to");
+        let again = Salts::load("secret".into(), 1, dir.path());
+        assert_ne!(again.for_date(d(2024, 1, 15)), monday);
+        assert_ne!(
+            Salts::in_memory("secret".into(), 1).for_date(d(2024, 1, 15)),
+            monday
         );
     }
 
     #[test]
-    fn test_daily_salt_changes_by_date() {
-        assert_ne!(
-            daily_salt("secret", d(2024, 1, 15)),
-            daily_salt("secret", d(2024, 1, 16))
-        );
+    fn test_a_salt_made_under_a_wrong_clock_does_not_stop_the_rotation() {
+        let salts = Salts::in_memory("secret".into(), 1);
+        let ahead = salts.for_date(d(2025, 6, 1));
+        let today = salts.for_date(d(2024, 6, 1));
+        assert_ne!(ahead, today);
+        assert_eq!(salts.for_date(d(2024, 6, 1)), today);
+        // Set back by a moment across midnight: the same visitors as before.
+        assert_eq!(salts.for_date(d(2024, 5, 31)), today);
+        assert_ne!(salts.for_date(d(2024, 6, 2)), today);
     }
 
     #[test]
-    fn test_daily_salt_changes_by_secret() {
-        assert_ne!(
-            daily_salt("secret1", d(2024, 1, 15)),
-            daily_salt("secret2", d(2024, 1, 15))
-        );
+    fn test_salt_file_problems_do_not_stop_ingestion() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("salt.json"), b"not json").unwrap();
+        let day = d(2024, 1, 15);
+        let salts = Salts::load("secret".into(), 1, dir.path());
+        assert_eq!(salts.for_date(day), salts.for_date(day));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.path().join("salt.json"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // Changing the rotation starts a new period at once.
+        let weekly = Salts::load("secret".into(), 7, dir.path());
+        assert_ne!(weekly.for_date(day), salts.for_date(day));
     }
 
     #[test]
@@ -252,48 +390,6 @@ mod tests {
             salt_period(d(2024, 1, 15), 1)
         );
     }
-
-    #[test]
-    fn test_longer_rotation_keeps_visitor_id_stable_across_days() {
-        // This is the property that makes retention cohorts possible: within
-        // one rotation period the same visitor keeps one ID.
-        let start = period_start(d(2024, 1, 15), 30);
-        let first = generate_visitor_id(
-            "a.com",
-            "1.2.3.4",
-            "UA",
-            &rotating_salt("secret", start, 30),
-        );
-        for offset in [1u64, 7, 14, 29] {
-            let day = start + chrono::Days::new(offset);
-            assert_eq!(
-                first,
-                generate_visitor_id("a.com", "1.2.3.4", "UA", &rotating_salt("secret", day, 30)),
-                "the visitor ID changed {offset} days into a 30-day period"
-            );
-        }
-        assert_ne!(
-            first,
-            generate_visitor_id(
-                "a.com",
-                "1.2.3.4",
-                "UA",
-                &rotating_salt("secret", start + chrono::Days::new(30), 30),
-            ),
-            "the visitor ID must become unlinkable once the salt rotates"
-        );
-    }
-
-    #[test]
-    fn test_daily_rotation_breaks_visitor_id_across_days() {
-        // The documented consequence of the privacy-preserving default.
-        let s1 = rotating_salt("secret", d(2024, 1, 15), 1);
-        let s2 = rotating_salt("secret", d(2024, 1, 16), 1);
-        assert_ne!(
-            generate_visitor_id("a.com", "1.2.3.4", "UA", &s1),
-            generate_visitor_id("a.com", "1.2.3.4", "UA", &s2)
-        );
-    }
 }
 
 #[cfg(test)]
@@ -341,20 +437,6 @@ mod prop_tests {
             prop_assert_ne!(
                 generate_visitor_id(&a, &ip, "UA", "salt"),
                 generate_visitor_id(&b, &ip, "UA", "salt")
-            );
-        }
-
-        /// Daily rotation: the salt differs on any two distinct days.
-        #[test]
-        fn prop_daily_salt_changes_per_day(
-            secret in "[A-Za-z0-9]{1,20}",
-            day_a in 0u32..180u32,
-            day_b in 180u32..360u32,
-        ) {
-            let base = NaiveDate::from_ymd_opt(2024, 1, 1).unwrap();
-            prop_assert_ne!(
-                daily_salt(&secret, base + Duration::days(i64::from(day_a))),
-                daily_salt(&secret, base + Duration::days(i64::from(day_b)))
             );
         }
 

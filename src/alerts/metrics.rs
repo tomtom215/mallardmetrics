@@ -100,7 +100,7 @@ impl AlertMetrics {
             ),
             (
                 "mallard_notifications_failed_total",
-                "Webhook notifications abandoned after their retries, by kind",
+                "Rounds of delivery attempts that all failed, by kind; retried for up to a day",
                 &self.failed,
             ),
             (

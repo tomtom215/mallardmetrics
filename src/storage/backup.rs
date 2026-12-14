@@ -182,19 +182,7 @@ fn snapshot_into(
     // Fold the write-ahead log into the main file so the copy reads one state.
     conn.execute_batch("CHECKPOINT")?;
     let source: String = conn.query_row("SELECT current_database()", [], |row| row.get(0))?;
-    let db_path = dest.join(BACKUP_DB_FILE);
-    let attach = format!(
-        "ATTACH '{}' AS mallard_backup; COPY FROM DATABASE \"{}\" TO mallard_backup;",
-        db_path.to_string_lossy().replace('\'', "''"),
-        source.replace('"', "\"\""),
-    );
-    conn.execute_batch(&attach)?;
-    let hot_rows: u64 =
-        conn.query_row("SELECT COUNT(*) FROM mallard_backup.events", [], |row| {
-            row.get(0)
-        })?;
-    // Detach so the backup file is closed, checkpointed and complete.
-    conn.execute_batch("DETACH mallard_backup")?;
+    let hot_rows = copy_database(&conn, &source, &dest.join(BACKUP_DB_FILE))?;
 
     let mut stats = TreeStats::default();
     link_tree(
@@ -241,6 +229,34 @@ fn snapshot_into(
     )?;
     sync_dir(dest);
     Ok(report)
+}
+
+/// Copy the live database `source` into a new file. Returns its event count.
+///
+/// Always detaches: the copy is attached to the server's own writer connection,
+/// so one left behind by a full disk would hold the deleted file open and make
+/// every later backup fail with "already exists".
+fn copy_database(conn: &Connection, source: &str, dest: &Path) -> Result<u64, duckdb::Error> {
+    conn.execute_batch(&format!(
+        "ATTACH '{}' AS mallard_backup",
+        dest.to_string_lossy().replace('\'', "''")
+    ))?;
+    let copied = conn
+        .execute_batch(&format!(
+            "COPY FROM DATABASE \"{}\" TO mallard_backup",
+            source.replace('"', "\"\"")
+        ))
+        .and_then(|()| {
+            conn.query_row("SELECT COUNT(*) FROM mallard_backup.events", [], |row| {
+                row.get(0)
+            })
+        });
+    // Detaching checkpoints and closes the file, so its failure is a failed
+    // backup too.
+    let detached = conn.execute_batch("DETACH mallard_backup");
+    let rows = copied?;
+    detached?;
+    Ok(rows)
 }
 
 #[derive(Default)]
@@ -622,5 +638,24 @@ mod tests {
         assert_eq!(report.parquet_files, 0);
         assert_eq!(report.hot_rows, 1);
         assert!(report.path.join(BACKUP_EVENTS_DIR).is_dir());
+    }
+
+    #[test]
+    fn test_a_failed_copy_does_not_break_the_next_backup() {
+        let (dir, conn, events) = fixture();
+        insert(&conn.lock(), "a.com", "2024-01-15 10:00:00");
+        // Without its table the copy fails after the target has been attached.
+        conn.lock()
+            .execute_batch("ALTER TABLE events RENAME TO hidden")
+            .unwrap();
+        let backups = dir.path().join("backups");
+        let backup = |name: &str| {
+            create_backup(&conn, &TierLock::new(), dir.path(), &events, &backups, name)
+        };
+        assert!(backup("first").is_err(), "the copy must fail for this test");
+        conn.lock()
+            .execute_batch("ALTER TABLE hidden RENAME TO events")
+            .unwrap();
+        assert_eq!(backup("second").unwrap().hot_rows, 1);
     }
 }

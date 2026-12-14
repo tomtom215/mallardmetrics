@@ -53,16 +53,16 @@ impl TierLock {
     }
 }
 
+/// A connection taken from a [`ReaderPool`]; dropping it gives it back.
+pub type PooledConnection = parking_lot::ArcMutexGuard<parking_lot::RawMutex, Connection>;
+
 /// A pool of read-only DuckDB connections for serving analytics queries.
 ///
-/// Every query used to contend for the single writer connection, so one slow
-/// dashboard query blocked event ingestion — and a dashboard load, which fires
-/// a dozen requests at once, serialised end to end.
+/// Separate from the writer, so a slow query cannot hold up ingestion.
 ///
 /// DuckDB connections opened against the same database share its buffer pool
 /// and catalog, so cloning is cheap and reads see the writer's committed data.
-/// The pool is a fixed set of `Mutex<Connection>`s handed out round-robin;
-/// DuckDB parallelises within a single query, so a small pool is the right
+/// DuckDB parallelises within a single query, so a small fixed pool is the right
 /// shape rather than one connection per request.
 #[derive(Clone)]
 pub struct ReaderPool {
@@ -73,10 +73,9 @@ pub struct ReaderPool {
 impl ReaderPool {
     /// Build a pool of `size` readers cloned from `writer`.
     ///
-    /// `size` of 0 or 1 yields a pool that shares the writer connection, which
-    /// is the previous behaviour and what the in-memory test databases need
-    /// (an in-memory database is private to its connection, so a clone would
-    /// see an empty catalog).
+    /// `size` of 0 or 1 yields a pool that shares the writer connection.
+    /// In-memory databases need that: each is private to its connection, so a
+    /// clone would see an empty catalog.
     ///
     /// A connection that cannot be cloned is skipped with a warning rather than
     /// failing startup: serving reads from the writer is slower but correct.
@@ -131,13 +130,24 @@ impl ReaderPool {
         false
     }
 
-    /// Take the next connection, round-robin.
+    /// A connection nobody is using, or `None` when all are busy.
+    pub fn try_acquire(&self) -> Option<PooledConnection> {
+        // Starting at a different one each time spreads work over them all.
+        let start = self.next.fetch_add(1, Ordering::Relaxed);
+        let n = self.connections.len();
+        (0..n).find_map(|i| self.connections[(start + i) % n].try_lock_arc())
+    }
+
+    /// A connection, waiting for one if all are busy.
     ///
-    /// Returns the `Arc` rather than a guard so the caller controls how long the
-    /// lock is held; every caller runs inside `spawn_blocking`.
-    pub fn acquire(&self) -> Arc<Mutex<Connection>> {
-        let index = self.next.fetch_add(1, Ordering::Relaxed) % self.connections.len();
-        Arc::clone(&self.connections[index])
+    /// Blocks the thread, so async callers go through `spawn_blocking`. The query
+    /// runner admits no more queries than there are connections, so in practice
+    /// only the writer sharing a pool of one makes this wait.
+    pub fn acquire(&self) -> PooledConnection {
+        self.try_acquire().unwrap_or_else(|| {
+            let next = self.next.load(Ordering::Relaxed) % self.connections.len();
+            self.connections[next].lock_arc()
+        })
     }
 
     /// Apply a setup step to every connection in the pool.
@@ -253,9 +263,7 @@ mod tests {
             let count: u64 = {
                 let _tier = tier.read();
                 let conn = readers.acquire();
-                let guard = conn.lock();
-                guard
-                    .query_row("SELECT COUNT(*) FROM events_all", [], |row| row.get(0))
+                conn.query_row("SELECT COUNT(*) FROM events_all", [], |row| row.get(0))
                     .unwrap()
             };
             // The counter runs ahead of the inserts, so it is an upper bound
@@ -275,7 +283,6 @@ mod tests {
 
         let total: u64 = readers
             .acquire()
-            .lock()
             .query_row("SELECT COUNT(*) FROM events_all", [], |row| row.get(0))
             .unwrap();
         assert_eq!(total, (BATCH * ROUNDS) as u64, "every event exactly once");
@@ -307,31 +314,27 @@ mod tests {
             .unwrap();
         let count: i64 = pool
             .acquire()
-            .lock()
             .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
             .unwrap();
         assert_eq!(count, 1);
     }
 
     #[test]
-    fn test_acquire_round_robins() {
+    fn test_a_busy_connection_is_never_handed_out_while_another_is_free() {
         let dir = tempfile::tempdir().unwrap();
         let conn = Connection::open(dir.path().join("test.duckdb")).unwrap();
-        crate::storage::schema::init_schema(&conn).unwrap();
-        let w = Arc::new(Mutex::new(conn));
-        let pool = ReaderPool::new(&w, 3);
+        let pool = ReaderPool::new(&Arc::new(Mutex::new(conn)), 3);
         assert_eq!(pool.len(), 3);
 
-        // Three successive acquisitions must hand out three distinct handles,
-        // otherwise concurrent queries would serialise on one mutex.
-        let a = pool.acquire();
-        let b = pool.acquire();
-        let c = pool.acquire();
-        assert!(!Arc::ptr_eq(&a, &b));
-        assert!(!Arc::ptr_eq(&b, &c));
-        assert!(!Arc::ptr_eq(&a, &c));
-        // The fourth wraps back to the first.
-        assert!(Arc::ptr_eq(&pool.acquire(), &a));
+        let slow = pool.acquire();
+        for _ in 0..10 {
+            assert!(pool.try_acquire().is_some(), "two connections are free");
+        }
+        let (_second, third) = (pool.acquire(), pool.acquire());
+        assert!(pool.try_acquire().is_none(), "all three are busy");
+        drop(third);
+        assert!(pool.try_acquire().is_some());
+        drop(slow);
     }
 
     #[test]
@@ -352,7 +355,6 @@ mod tests {
         for _ in 0..4 {
             let count: i64 = pool
                 .acquire()
-                .lock()
                 .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
                 .unwrap();
             assert_eq!(count, 1, "every reader must see committed writes");
@@ -395,7 +397,6 @@ mod tests {
         for _ in 0..6 {
             let count: i64 = pool
                 .acquire()
-                .lock()
                 .query_row("SELECT COUNT(*) FROM events_all", [], |row| row.get(0))
                 .unwrap();
             assert_eq!(count, 1, "a reader lost sight of the flushed event");
@@ -433,14 +434,13 @@ mod tests {
         // The view reaches the reader without any action on the reader.
         crate::storage::schema::setup_query_view(&w.lock(), &dir.path().join("events")).unwrap();
         reader
-            .lock()
             .query_row::<i64, _, _>("SELECT COUNT(*) FROM events_all", [], |row| row.get(0))
             .expect("a view created on the writer must be visible to a reader");
 
         // The extension does not: the reader has to load it itself.
-        let before = crate::storage::schema::behavioral_version(&reader.lock());
-        crate::storage::schema::load_behavioral_extension(&reader.lock()).unwrap();
-        let after = crate::storage::schema::behavioral_version(&reader.lock());
+        let before = crate::storage::schema::behavioral_version(&reader);
+        crate::storage::schema::load_behavioral_extension(&reader).unwrap();
+        let after = crate::storage::schema::behavioral_version(&reader);
         assert!(
             after.is_some(),
             "the reader must report a version once it has loaded the extension"

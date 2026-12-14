@@ -3,10 +3,12 @@
 # =============================================================================
 #
 # Usage:
-#   1. Copy deploy/.env.example → deploy/.env and fill in every value.
-#   2. Run deploy/setup.sh to provision the host (LUKS, firewall, Docker).
-#   3. From the repo root:
-#        docker compose -f deploy/docker-compose.production.yml --env-file deploy/.env up -d
+#   sudo deploy/setup.sh     provisions the host, writes deploy/.env with generated
+#                            secrets, and starts this stack
+#
+#   On a host you provision yourself: copy deploy/.env.example to deploy/.env, fill
+#   in the empty values, then from the repo root
+#   docker compose -f deploy/docker-compose.production.yml --env-file deploy/.env up -d
 #
 # Architecture:
 #   Internet → caddy_external network → Caddy (TLS, reverse proxy)
@@ -71,9 +73,9 @@ services:
       - caddy-config:/config
 
     environment:
-      DOMAIN:               ${DOMAIN}
-      ACME_EMAIL:           ${ACME_EMAIL}
-      CLOUDFLARE_API_TOKEN: ${CLOUDFLARE_API_TOKEN}
+      DOMAIN:               ${DOMAIN:?set it in deploy/.env}
+      ACME_EMAIL:           ${ACME_EMAIL:?set it in deploy/.env}
+      CLOUDFLARE_API_TOKEN: ${CLOUDFLARE_API_TOKEN:?set it in deploy/.env}
 
     # Caddy's access and error logs go to stdout/stderr with the visitor's IP,
     # User-Agent, headers and query string removed (see the Caddyfile), so the
@@ -154,7 +156,7 @@ services:
     # This has one consequence worth knowing before you wonder why half the
     # dashboard says "Not available": the DuckDB `behavioral` extension is
     # downloaded on first run, and there is nowhere to download it from here, so
-    # funnels, retention, sessions, sequences and flow answer 503. Seed it once
+    # funnels, retention, sequences and flow answer 503. Seed it once
     # onto the data volume (setup.sh does this for you) and it is loaded from
     # disk from then on:
     #
@@ -166,6 +168,9 @@ services:
     # Re-run this after any DuckDB upgrade (check /health/detailed for
     # `behavioral_version`). See docs/src/deploy-vps.md, "Seed the behavioral
     # extension".
+    #
+    # Webhook alerts need a way out too: add `- caddy_external` below if you
+    # configure MALLARD_ALERTS_WEBHOOK_URL.
     networks:
       - proxy
 
@@ -181,43 +186,88 @@ services:
       MALLARD_HOST:      0.0.0.0
       MALLARD_PORT:      8000
 
-      # ---- Security (all required in production) ----
-      MALLARD_SECRET:           ${MALLARD_SECRET}
-      MALLARD_ADMIN_PASSWORD:   ${MALLARD_ADMIN_PASSWORD}
+      # ---- Required ----
+      MALLARD_SECRET:         ${MALLARD_SECRET:?set it in deploy/.env}
+      MALLARD_ADMIN_PASSWORD: ${MALLARD_ADMIN_PASSWORD:?set it in deploy/.env}
+      MALLARD_METRICS_TOKEN:  ${MALLARD_METRICS_TOKEN:?set it in deploy/.env}
+
+      # ---- Fixed by this deployment ----
       MALLARD_DASHBOARD_ORIGIN: https://${DOMAIN}
       MALLARD_SECURE_COOKIES:   "true"
-      MALLARD_METRICS_TOKEN:    ${MALLARD_METRICS_TOKEN}
-
-      # ---- Client address (behind the bundled Caddy) ----
-      # Mallard's only peer is the Caddy container. Without these, every
-      # visitor shares Caddy's address: the login lockout is keyed by it (five
-      # wrong passwords from anyone lock the admin out), unique visitors
-      # collapse to distinct User-Agents, and GeoIP never resolves
-      # (LESSONS.md, L31). Caddy overwrites X-Forwarded-For with the single
-      # address it accepted the connection from, so exactly one hop is trusted.
-      # MALLARD_TRUSTED_PROXY_HOPS requires a Mallard build that reads it;
-      # older builds ignore it and take the leftmost entry, which is the same
-      # address when Caddy is the only proxy.
+      # Mallard's only peer is Caddy, which overwrites X-Forwarded-For with the
+      # address it accepted the connection from. Without these every visitor would
+      # share Caddy's address: one visitor, one login lockout, no GeoIP.
       MALLARD_TRUST_PROXY_HEADERS: "true"
       MALLARD_TRUSTED_PROXY_HOPS:  "1"
 
-      # ---- Behaviour ----
-      # IMPORTANT: env var names must match config.rs exactly.
-      # MALLARD_RATE_LIMIT       → config.rate_limit_per_site
-      # MALLARD_CACHE_TTL        → config.cache_ttl_secs
-      # MALLARD_GEOIP_DB         → config.geoip_db_path
-      MALLARD_LOG_FORMAT:             json
-      MALLARD_FILTER_BOTS:            "true"
-      MALLARD_RETENTION_DAYS:         ${MALLARD_RETENTION_DAYS:-365}
-      MALLARD_RATE_LIMIT:             ${MALLARD_RATE_LIMIT:-200}
-      MALLARD_CACHE_TTL:              ${MALLARD_CACHE_TTL:-300}
-      MALLARD_MAX_CONCURRENT_QUERIES: ${MALLARD_MAX_CONCURRENT_QUERIES:-10}
-      MALLARD_MAX_LOGIN_ATTEMPTS:     ${MALLARD_MAX_LOGIN_ATTEMPTS:-5}
-      MALLARD_LOGIN_LOCKOUT:          ${MALLARD_LOGIN_LOCKOUT:-300}
-      MALLARD_SITE_IDS:               ${MALLARD_SITE_IDS:-}
-      MALLARD_GEOIP_DB:               ${MALLARD_GEOIP_DB:-}
-      MALLARD_DUCKDB_MEMORY_LIMIT:    ${MALLARD_DUCKDB_MEMORY_LIMIT:-1280MB}
-      MALLARD_DUCKDB_THREADS:         ${MALLARD_DUCKDB_THREADS:-2}
+      # ---- Defaults for a small server ----
+      MALLARD_LOG_FORMAT:          ${MALLARD_LOG_FORMAT:-json}
+      MALLARD_RETENTION_DAYS:      ${MALLARD_RETENTION_DAYS:-365}
+      MALLARD_RATE_LIMIT:          ${MALLARD_RATE_LIMIT:-200}
+      MALLARD_DUCKDB_MEMORY_LIMIT: ${MALLARD_DUCKDB_MEMORY_LIMIT:-1280MB}
+      MALLARD_DUCKDB_THREADS:      ${MALLARD_DUCKDB_THREADS:-2}
+
+      # ---- Everything else, passed through when deploy/.env sets it ----
+      # A setting missing from this list would be ignored without a word, so a test
+      # (config::tests) compares it with mallard-metrics.toml.example.
+      MALLARD_ALERTS_ALLOW_HTTP_WEBHOOK:
+      MALLARD_ALERTS_ALLOW_PRIVATE_WEBHOOK_TARGETS:
+      MALLARD_ALERTS_BEHAVIORAL_GRACE_SECS:
+      MALLARD_ALERTS_CHECK_INTERVAL_SECS:
+      MALLARD_ALERTS_DAILY_REPORT:
+      MALLARD_ALERTS_EVICTIONS_SPIKE_THRESHOLD:
+      MALLARD_ALERTS_FAILURE_WINDOW_SECS:
+      MALLARD_ALERTS_FLUSH_STALLED_SECS:
+      MALLARD_ALERTS_MAX_ATTEMPTS:
+      MALLARD_ALERTS_OPERATIONAL:
+      MALLARD_ALERTS_PAYLOAD_FORMAT:
+      MALLARD_ALERTS_RENOTIFY_SECS:
+      MALLARD_ALERTS_REPORT_HOUR_UTC:
+      MALLARD_ALERTS_SITES:
+      MALLARD_ALERTS_TIMEOUT_SECS:
+      MALLARD_ALERTS_TRAFFIC_BASELINE_WEEKS:
+      MALLARD_ALERTS_TRAFFIC_DROP_PERCENT:
+      MALLARD_ALERTS_TRAFFIC_MIN_PAGEVIEWS:
+      MALLARD_ALERTS_TRAFFIC_RISE_PERCENT:
+      MALLARD_ALERTS_WEBHOOK_CA_FILE:
+      MALLARD_ALERTS_WEBHOOK_SECRET:
+      MALLARD_ALERTS_WEBHOOK_URL:
+      MALLARD_ALERTS_WEEKLY_REPORT:
+      MALLARD_ALERTS_WEEKLY_REPORT_DAY:
+      MALLARD_ASN_DB:
+      MALLARD_CACHE_MAX_ENTRIES:
+      MALLARD_CACHE_TTL:
+      MALLARD_COMMIT_INTERVAL_MS:
+      MALLARD_COMPACT_AFTER_FILES:
+      MALLARD_DATACENTER_ASNS:
+      MALLARD_FILTER_BOTS:
+      MALLARD_FLUSH_COUNT:
+      MALLARD_FLUSH_INTERVAL:
+      MALLARD_GDPR_MODE:
+      MALLARD_GEOIP_DB:
+      MALLARD_GEOIP_PRECISION:
+      MALLARD_LOGIN_LOCKOUT:
+      MALLARD_MAX_BUFFERED_EVENTS:
+      MALLARD_MAX_CONCURRENT_QUERIES:
+      MALLARD_MAX_LOGIN_ATTEMPTS:
+      MALLARD_MAX_SESSIONS:
+      MALLARD_MAX_TRACKED_KEYS:
+      MALLARD_QUERY_DEADLINE_SECS:
+      MALLARD_QUERY_QUEUE_WAIT_SECS:
+      MALLARD_RATE_LIMIT_PER_IP:
+      MALLARD_READ_CONNECTIONS:
+      MALLARD_REALTIME_WINDOW_MINUTES:
+      MALLARD_ROUND_TIMESTAMPS:
+      MALLARD_SESSION_TTL:
+      MALLARD_SESSION_WINDOW_MINUTES:
+      MALLARD_SHUTDOWN_TIMEOUT:
+      MALLARD_SITE_IDS:
+      MALLARD_STRIP_REFERRER_QUERY:
+      MALLARD_SUPPRESS_BROWSER_VERSION:
+      MALLARD_SUPPRESS_OS_VERSION:
+      MALLARD_SUPPRESS_SCREEN_SIZE:
+      MALLARD_SUPPRESS_VISITOR_ID:
+      MALLARD_VISITOR_SALT_ROTATION_DAYS:
 
       RUST_LOG: "mallard_metrics=info,tower_http=warn"
 
@@ -227,11 +277,7 @@ services:
         max-size: "50m"
         max-file: "7"
 
-    # The binary probes itself (`--healthcheck` -> /health/ready), so the
-    # distroless image needs no shell or curl. The previous "disabled" setting
-    # dated from the FROM scratch image, where the same exec-form check already
-    # worked; disabling it only hid an unhealthy backend from `docker ps` and
-    # from Caddy's depends_on.
+    # The image has no shell or curl; the binary probes its own /health/ready.
     healthcheck:
       test: ["CMD", "/mallard-metrics", "--healthcheck"]
       interval: 30s

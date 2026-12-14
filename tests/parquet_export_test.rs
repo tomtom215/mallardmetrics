@@ -16,8 +16,10 @@ const READONLY: &str = "mm_readonly_key_for_the_parquet_export_tests";
 
 fn state() -> (Arc<AppState>, tempfile::TempDir) {
     let keys = ApiKeyStore::default();
-    keys.add_key("admin", ADMIN, ApiKeyScope::Admin);
-    keys.add_key("read", READONLY, ApiKeyScope::ReadOnly);
+    keys.try_add_key("admin", ADMIN, ApiKeyScope::Admin)
+        .unwrap();
+    keys.try_add_key("read", READONLY, ApiKeyScope::ReadOnly)
+        .unwrap();
     state_builder()
         .admin_password("correct-horse-battery")
         .api_keys(keys)

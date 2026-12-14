@@ -1,38 +1,7 @@
 /*!
- * Mallard Metrics tracking script.
- *
- * Privacy-first: no cookies, no localStorage writes, no device fingerprinting,
- * no cross-site identifiers. The only state read is an explicit opt-out flag.
- *
- * Usage:
- *   <script defer src="https://analytics.example.com/mallard.js"
- *           data-domain="example.com"></script>
- *
- * Attributes (all optional except data-domain):
- *   data-api            Full ingest endpoint URL. Default: <script origin>/api/event
- *   data-exclude        Comma-separated path patterns to skip. "*" is a wildcard,
- *                       e.g. "/admin/*,/preview/*"
- *   data-include-local  "true" to also send from localhost / file: / private IPs.
- *                       Off by default so local development does not pollute data.
- *   data-honor-dnt      "true" to skip tracking when the browser sends
- *                       Do Not Track / Global Privacy Control.
- *   data-hash           "true" to treat hash changes as pageviews (hash routers);
- *                       "#/pricing" is reported as the path "/pricing".
- *   data-outbound       "true" to auto-track clicks on links to other origins
- *                       as an "Outbound Link: Click" event.
- *   data-downloads      "true" to auto-track clicks on file links as a
- *                       "File Download" event. Extensions can be overridden with
- *                       data-download-ext="pdf,zip,csv".
- *   data-link-query     "true" to keep the query string and fragment in the URL
- *                       reported for those two events (stripped by default).
- *
- * Manual events:
- *   mallard('signup')
- *   mallard('purchase', { revenue: 49.99, currency: 'USD', props: { plan: 'pro' } })
- *   mallard('signup', { callback: fn })
- *
- * Opt out on a single browser (e.g. for site owners):
- *   localStorage.setItem('mallard_ignore', 'true')
+ * Mallard Metrics tracker. No cookies, no storage writes, no fingerprinting.
+ * Options and events: docs/src/tracking-script.md in
+ * https://github.com/tomtom215/mallardmetrics
  */
 (function (window, document) {
   'use strict';
@@ -47,6 +16,13 @@
   var endpoint =
     script.getAttribute('data-api') ||
     new URL(script.src, document.baseURI).origin + '/api/event';
+
+  // A second copy of the tag, or one re-run by a client-side body swap, would
+  // wrap `history` again and count every page twice.
+  var instance = domain + '|' + endpoint;
+  var loaded = (window.mallardLoaded = window.mallardLoaded || {});
+  if (loaded[instance]) return;
+  loaded[instance] = true;
 
   var DEFAULT_DOWNLOAD_EXT =
     '7z,avi,csv,dmg,doc,docx,exe,gz,key,mid,midi,mkv,mp3,mp4,mpeg,mpg,msi,' +
@@ -137,39 +113,38 @@
 
   /* --- Transport ---------------------------------------------------------- */
 
+  // `text/plain` without credentials is a CORS "simple request": no preflight,
+  // and the server's `Access-Control-Allow-Origin: *` is acceptable to it.
+  // A beacon always carries credentials, so with a JSON body browsers block it.
   function send(body, callback) {
     var payload = JSON.stringify(body);
+    var done = callback || function () {};
 
-    // sendBeacon survives unload but reports no status, so a callback uses XHR.
-    if (!callback && navigator.sendBeacon) {
-      try {
-        if (navigator.sendBeacon(endpoint, new Blob([payload], { type: 'application/json' }))) {
-          return;
-        }
-      } catch (e) {
-        // fall through to XHR
-      }
+    // Without `keepalive` a fetch dies with the page; a plain-text beacon does not.
+    if (!callback && navigator.sendBeacon && !('keepalive' in Request.prototype)) {
+      navigator.sendBeacon(endpoint, payload);
+      return;
     }
-
-    var xhr = new XMLHttpRequest();
-    xhr.open('POST', endpoint, true);
-    xhr.setRequestHeader('Content-Type', 'application/json');
-    if (callback) {
-      xhr.onreadystatechange = function () {
-        if (xhr.readyState === 4) callback({ status: xhr.status });
-      };
-    }
-    xhr.send(payload);
+    fetch(endpoint, {
+      method: 'POST',
+      mode: 'cors',
+      credentials: 'omit',
+      keepalive: true,
+      headers: { 'Content-Type': 'text/plain' },
+      body: payload
+    }).then(
+      function (res) { done({ status: res.status }); },
+      function () { done({ status: 0 }); }
+    );
   }
 
   /* --- Event API ---------------------------------------------------------- */
 
-  function track(name, options) {
-    options = options || {};
-
-    if (prerendering()) return;
-    if (optedOut() || doNotTrack() || isLocalEnvironment()) return;
-    if (!domain) return;
+  // Returns false when the event was deliberately not sent.
+  function deliver(name, options) {
+    if (!domain || prerendering() || optedOut() || doNotTrack() || isLocalEnvironment()) {
+      return false;
+    }
 
     var url = options.url || pageUrl();
     var path;
@@ -178,7 +153,7 @@
     } catch (e) {
       path = window.location.pathname;
     }
-    if (isExcluded(path)) return;
+    if (isExcluded(path)) return false;
 
     var body = {
       d: domain,
@@ -192,6 +167,22 @@
     if (options.currency) body.rc = options.currency;
 
     send(body, options.callback);
+    return true;
+  }
+
+  // Never throws into the host page, and always settles the callback: pages
+  // navigate from it, so a visitor who opted out must not be left waiting.
+  function track(name, options) {
+    options = options || {};
+    var sent = false;
+    try {
+      sent = deliver(name, options);
+    } catch (e) {
+      // circular props, a malformed data-api
+    }
+    if (!sent && options.callback) {
+      setTimeout(function () { options.callback({ status: 0, ignored: true }); }, 0);
+    }
   }
 
   function pageview() {
@@ -234,41 +225,53 @@
 
   /* --- Automatic pageviews ------------------------------------------------ */
 
-  function pageKey() {
+  function pathKey() {
     var l = window.location;
-    return l.pathname + l.search + (flag('data-hash') ? l.hash : '');
+    return l.pathname + (flag('data-hash') ? l.hash : '');
   }
 
+  function pageKey() {
+    return pathKey() + window.location.search;
+  }
+
+  var lastPath = pathKey();
   var lastPage = pageKey();
 
-  function pageviewIfChanged() {
-    var current = pageKey();
-    if (current === lastPage) return;
-    lastPage = current;
+  // `replaced` is true for replaceState, which edits the current entry: routers
+  // use it to strip `utm_*` or mirror a search box into the query. Only a new
+  // path makes that a page view.
+  function pageviewIfChanged(replaced) {
+    var moved = replaced ? pathKey() !== lastPath : pageKey() !== lastPage;
+    lastPath = pathKey();
+    lastPage = pageKey();
+    // While prerendering, activation sends the pageview for the final URL.
+    if (!moved || prerendering()) return;
     navigated = true;
     pageview();
   }
 
-  function wrapHistory(method) {
+  function onNavigate() {
+    pageviewIfChanged(false);
+  }
+
+  function wrapHistory(method, replaced) {
     var original = window.history[method];
     if (typeof original !== 'function') return;
     window.history[method] = function () {
       var result = original.apply(this, arguments);
-      pageviewIfChanged();
+      pageviewIfChanged(replaced);
       return result;
     };
   }
 
   if (window.history && window.history.pushState) {
-    wrapHistory('pushState');
-    // replaceState is what most routers use for filter/query changes; without
-    // it those navigations were invisible.
-    wrapHistory('replaceState');
-    window.addEventListener('popstate', pageviewIfChanged);
+    wrapHistory('pushState', false);
+    wrapHistory('replaceState', true);
+    window.addEventListener('popstate', onNavigate);
   }
 
   if (flag('data-hash')) {
-    window.addEventListener('hashchange', pageviewIfChanged);
+    window.addEventListener('hashchange', onNavigate);
   }
 
   // A page restored from the back/forward cache is not re-run.
@@ -287,7 +290,8 @@
   }
 
   function handleClick(event) {
-    // Modified clicks need no special handling: sendBeacon survives the unload.
+    // `auxclick` also fires for the right button, which opens a menu, not a link.
+    if (event.button > 1) return;
     var link = event.target && event.target.closest && event.target.closest('a[href]');
     if (!link) return;
 
@@ -319,6 +323,7 @@
 
   if (flag('data-outbound') || flag('data-downloads')) {
     document.addEventListener('click', handleClick, true);
+    document.addEventListener('auxclick', handleClick, true);
   }
 
   /* --- Public API --------------------------------------------------------- */

@@ -2,7 +2,7 @@
 name = "mallard-metrics"
 version = "0.2.0"
 edition = "2024"
-rust-version = "1.98.0"
+rust-version = "1.100.1"
 description = "Self-hosted, privacy-focused web analytics powered by DuckDB and the behavioral extension"
 license = "AGPL-3.0-only"
 repository = "https://github.com/tomtom215/mallardmetrics"
@@ -11,6 +11,14 @@ keywords = ["analytics", "web", "duckdb", "privacy", "self-hosted"]
 categories = ["web-programming", "database"]
 
 [features]
+default = ["bundled"]
+# DuckDB compiled from source into the binary: what ships. `json` and `parquet`
+# must be built in, or DuckDB downloads them at the first query that needs them,
+# which fails on a network with no way out.
+bundled = ["duckdb/bundled", "duckdb/json", "duckdb/parquet"]
+# The official DuckDB library, downloaded instead of compiled. For development
+# and CI checks: `--no-default-features --features prebuilt,testing`.
+prebuilt = ["duckdb/download-lib"]
 # Exposes `mallard_metrics::test_support` (the AppState builder) to integration
 # tests. Enabled through the dev-dependency on this crate below; never enabled
 # for a release build, so `tempfile` stays out of the shipped binary.
@@ -18,62 +26,65 @@ testing = ["dep:tempfile"]
 
 [dependencies]
 axum = { version = "0.8.9", features = ["macros"] }
-duckdb = { version = "1.10506.1", features = ["bundled", "parquet", "chrono"] }
+# Pinned exactly: the crate's version encodes DuckDB's (1.20001.0 is DuckDB 2.0.1),
+# so a new major DuckDB looks like a compatible minor release to cargo.
+duckdb = { version = "=1.20001.0", default-features = false, features = ["chrono"] }
 hmac = "0.13"
 sha2 = "0.11"
 # Constant-time primitives for secret comparison; see api::auth::constant_time_eq.
 subtle = "2.6.1"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 # The `Stream` trait that `axum::body::Body::from_stream` takes; already in the
 # tree through tokio and axum.
 futures-core = "0.3.34"
 # The listener (`server::serve`) is hyper's HTTP/1 connection builder instead of
-# `axum::serve`, which has no way to set a header-read timeout (SI-14). HTTP/1
+# `axum::serve`, which has no way to set a header-read timeout. HTTP/1
 # only, as axum's default features give today (no `http2`, so no `h2` crate).
 # hyper-util supplies the graceful-shutdown helper, the Tokio timer and the
 # tower adapter.
-hyper = { version = "1.11.1", features = ["server", "http1"] }
-hyper-util = { version = "0.1.20", features = ["server-graceful", "service", "tokio"] }
-tokio = { version = "1.53.1", features = ["full"] }
+hyper = { version = "1.13.1", features = ["server", "http1"] }
+hyper-util = { version = "0.1.22", features = ["server-graceful", "service", "tokio"] }
+tokio = { version = "1.54.2", features = ["full"] }
 tower = { version = "0.5.3", features = ["util"] }
-tower-http = { version = "0.7.0", features = ["cors", "compression-gzip", "trace", "timeout"] }
+tower-http = { version = "0.7.1", features = ["cors", "compression-gzip", "trace", "timeout"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
-chrono = { version = "0.4.45", features = ["serde"] }
-uuid = { version = "1.26", features = ["v4"] }
+chrono = { version = "0.4.46", features = ["serde"] }
+uuid = { version = "1.29", features = ["v4"] }
 hex = "0.4.3"
-parking_lot = "0.12.5"
-rust-embed = { version = "8.12", features = ["compression"] }
+parking_lot = { version = "0.12.5", features = ["arc_lock", "send_guard"] }
+rust-embed = { version = "8.14", features = ["compression"] }
 mime_guess = "2.0.5"
-toml = "1.1.4"
-maxminddb = "0.32.0"
+toml = "1.2.3"
+maxminddb = "0.34.0"
 argon2 = "0.6"
-rand = "0.10.2"
+rand = "0.10.5"
 tempfile = { version = "3.27", optional = true }
 # Outbound webhook client (src/alerts). Hand-rolled HTTP/1.1 over tokio-rustls so
 # the connection can be pinned to the address that passed the SSRF check; see
 # docs/src/alerts-and-reports.md for why this beat reqwest, ureq and hyper-rustls.
 # `ring` only: no aws-lc C++ build. The trust store is Mozilla's, compiled in.
-rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12"] }
-webpki-roots = "1.0.10"
+webpki-roots = "1.0.12"
 # Already in the tree through hyper; parses the receiver's status line and headers.
 httparse = "1.10.1"
 
 [dev-dependencies]
+tokio = { version = "1.54.2", features = ["full", "test-util"] }
 # Self-dependency so integration tests and benches see the `testing`
 # feature. Cargo unifies features across the dev graph, so the library is built
 # once with the helper available to every test target.
-mallard-metrics = { path = ".", features = ["testing"] }
+mallard-metrics = { path = ".", default-features = false, features = ["testing"] }
 criterion = { version = "0.8.2", features = ["html_reports"] }
-proptest = "1.11"
+proptest = "1.12"
 tempfile = "3.27"
 tower = { version = "0.5.3", features = ["util"] }
 http-body-util = "0.1.5"
 # Test-only: a throwaway certificate for the local HTTPS receiver, so no private
 # key is committed to the repository.
-rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring", "pem"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "ring", "pem"] }
 
 [[bench]]
 name = "ingest_bench"
@@ -110,3 +121,5 @@ doc_markdown = "allow"
 # a result purely to end a guard's scope, which `let_and_return` then flags.
 # Lock scopes here are deliberate and are documented where they matter.
 significant_drop_tightening = "allow"
+# `assert!(x.is_empty())` says what it means; the suggested comparison does not.
+assert_is_empty = "allow"

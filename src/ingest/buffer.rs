@@ -1,4 +1,4 @@
-use crate::storage::parquet::ParquetStorage;
+use crate::storage::parquet::{FlushReport, ParquetStorage};
 use chrono::NaiveDateTime;
 use duckdb::Connection;
 use parking_lot::Mutex;
@@ -45,11 +45,21 @@ pub struct Event {
     pub revenue_currency: Option<String>,
 }
 
-/// Thread-safe event buffer that accumulates events and flushes them to
-/// DuckDB (and onward to Parquet) when a threshold is reached.
+/// Events on their way to storage.
+///
+/// They pass through three places, and each move is a separate step so that no
+/// request waits for a disk:
+///
+/// 1. [`push`](Self::push) appends to memory. This is all a request does.
+/// 2. [`commit`](Self::commit) writes them to the DuckDB hot table, about once a
+///    second. From here they survive a crash and queries see them.
+/// 3. [`flush`](Self::flush) moves the hot table to Parquet, every few minutes.
+///
+/// A process killed outright therefore loses at most one commit interval.
 pub struct EventBuffer {
     events: Mutex<Vec<Event>>,
-    flush_threshold: usize,
+    /// Buffered events that make a commit due before its timer.
+    commit_threshold: usize,
     /// Hard cap on buffered events. 0 = unlimited.
     max_buffered: usize,
     conn: Arc<Mutex<Connection>>,
@@ -57,40 +67,40 @@ pub struct EventBuffer {
     /// Held exclusively while the hot and cold tiers disagree. See
     /// [`TierLock`](crate::storage::TierLock).
     tier_lock: crate::storage::TierLock,
+    /// Signalled when `commit_threshold` is reached.
+    commit_due: tokio::sync::Notify,
     /// Events discarded because the buffer was at capacity.
     pub dropped_events: Arc<AtomicU64>,
-    /// Flushes that failed after the triggering event was already safe (in the
-    /// retry buffer or the hot table). Exposed so `/metrics` can show a
-    /// persistently failing flush without failing the requests that hit it.
-    pub flush_failures: Arc<AtomicU64>,
+    /// Commits that failed. The events went back into the buffer.
+    pub commit_failures: Arc<AtomicU64>,
     /// Set by [`shutdown_flush`](Self::shutdown_flush); later pushes are refused.
     closed: AtomicBool,
-    /// Rows may remain in the hot table that a previous flush did not move to
-    /// Parquet (a failure, or the per-flush partition cap). They are durable
-    /// and queryable, but only a flush moves them, and `flush` returns early on
-    /// an empty buffer unless this is set (SI-26).
+    /// The hot table may hold rows, so a flush has work to do. Written only with
+    /// the connection locked.
     hot_dirty: AtomicBool,
 }
 
 impl EventBuffer {
     pub fn new(
-        flush_threshold: usize,
+        commit_threshold: usize,
         max_buffered: usize,
         conn: Arc<Mutex<Connection>>,
         storage: ParquetStorage,
         tier_lock: crate::storage::TierLock,
     ) -> Self {
         Self {
-            events: Mutex::new(Vec::with_capacity(flush_threshold.min(4096))),
-            flush_threshold,
+            events: Mutex::new(Vec::with_capacity(commit_threshold.min(4096))),
+            commit_threshold,
             max_buffered,
             conn,
             storage,
             tier_lock,
+            commit_due: tokio::sync::Notify::new(),
             dropped_events: Arc::new(AtomicU64::new(0)),
-            flush_failures: Arc::new(AtomicU64::new(0)),
+            commit_failures: Arc::new(AtomicU64::new(0)),
             closed: AtomicBool::new(false),
-            hot_dirty: AtomicBool::new(false),
+            // A previous run may have left rows there.
+            hot_dirty: AtomicBool::new(true),
         }
     }
 
@@ -110,62 +120,38 @@ impl EventBuffer {
         &self.storage
     }
 
-    /// Add an event to the buffer, flushing if the threshold is reached.
-    ///
-    /// Returns `Ok(Some(n))` when a flush wrote `n` events, `Ok(None)` when the
-    /// event was merely buffered.
-    ///
-    /// A flush that fails after this event was accepted does **not** fail the
-    /// call. The event is either back in the retry buffer or already committed
-    /// to the hot table, so reporting an error would make the one unlucky
-    /// request that tipped the threshold answer 5xx for an event that is safe,
-    /// and a client that retries would then duplicate it (F-12, SI-26). The
-    /// failure is logged and counted in [`flush_failures`](Self::flush_failures).
+    /// Accept an event. Only touches memory, so it is safe to call from async code.
     ///
     /// # Errors
     ///
-    /// Returns [`BufferError::AtCapacity`] when the buffer is full (which only
-    /// happens if flushes have been failing) or when this event was discarded
-    /// while restoring a failed flush, and [`BufferError::Closed`] after
+    /// [`BufferError::AtCapacity`] when the buffer is full, which only happens
+    /// while commits are failing, and [`BufferError::Closed`] after
     /// [`shutdown_flush`](Self::shutdown_flush).
-    pub fn push(&self, event: Event) -> Result<Option<usize>, BufferError> {
-        let should_flush = {
+    pub fn push(&self, event: Event) -> Result<(), BufferError> {
+        let buffered = {
             let mut events = self.events.lock();
-            // Checked under the lock `shutdown_flush` drains with, so an event
-            // is either drained by it or refused here, never silently stranded.
+            // Checked under the lock a commit drains with, so an event is either
+            // drained by the final one or refused here, never stranded.
             if self.closed.load(Ordering::Acquire) {
                 return Err(BufferError::Closed);
             }
             if self.max_buffered > 0 && events.len() >= self.max_buffered {
-                // Refusing the newest event (rather than growing without bound)
-                // keeps memory flat when flushes are failing — e.g. a full disk.
+                // Refusing the newest event keeps memory flat, e.g. on a full disk.
                 self.dropped_events.fetch_add(1, Ordering::Relaxed);
                 return Err(BufferError::AtCapacity(self.max_buffered));
             }
             events.push(event);
-            events.len() >= self.flush_threshold
+            events.len()
         };
-
-        if !should_flush {
-            return Ok(None);
+        if buffered >= self.commit_threshold {
+            self.commit_due.notify_one();
         }
+        Ok(())
+    }
 
-        let dropped_before = self.dropped_events.load(Ordering::Relaxed);
-        match self.flush() {
-            Ok(n) => Ok(Some(n)),
-            Err(e @ (BufferError::Flush(_) | BufferError::Insert(_))) => {
-                self.flush_failures.fetch_add(1, Ordering::Relaxed);
-                tracing::error!(error = %e, "Flush failed; the event stays buffered or in the hot table");
-                if self.dropped_events.load(Ordering::Relaxed) > dropped_before {
-                    // Restoring the failed batch overflowed the cap; this event
-                    // may be among those discarded, so it is not safe to say Ok.
-                    Err(BufferError::AtCapacity(self.max_buffered))
-                } else {
-                    Ok(None)
-                }
-            }
-            Err(other) => Err(other),
-        }
+    /// Resolves when enough events are buffered to commit ahead of the timer.
+    pub async fn commit_due(&self) {
+        self.commit_due.notified().await;
     }
 
     /// Current number of buffered events.
@@ -178,205 +164,127 @@ impl EventBuffer {
         self.events.lock().is_empty()
     }
 
-    /// Put drained events back at the front of the buffer after a failed flush.
+    /// Put drained events back at the front of the buffer after a failed commit.
     ///
     /// Anything beyond `max_buffered` is discarded and counted, so a persistent
-    /// flush failure cannot grow the buffer without bound.
+    /// failure cannot grow the buffer without bound.
     fn restore(&self, events: Vec<Event>) {
         let mut buf = self.events.lock();
         let mut restored = events;
         restored.append(&mut buf);
         if self.max_buffered > 0 && restored.len() > self.max_buffered {
             let overflow = restored.len() - self.max_buffered;
-            // Keep the oldest events: they are the ones closest to being durable,
-            // and dropping from the tail keeps the buffer chronologically dense.
+            // Dropping from the tail keeps the buffer chronologically dense.
             restored.truncate(self.max_buffered);
             self.dropped_events
                 .fetch_add(overflow as u64, Ordering::Relaxed);
             tracing::warn!(
                 overflow,
                 max_buffered = self.max_buffered,
-                "Event buffer at capacity after a failed flush; dropped newest events"
+                "Event buffer at capacity after a failed commit; dropped newest events"
             );
         }
         *buf = restored;
     }
 
-    /// Flush all buffered events to DuckDB and onward to Parquet.
+    /// Write the buffered events to the hot table. Returns how many.
     ///
-    /// # Atomicity
-    ///
-    /// Events are drained from the buffer before any insert begins, so a
-    /// concurrent flush can never process them twice. If the insert fails they
-    /// are restored for the next attempt.
-    ///
-    /// If the inserts succeed but the Parquet write fails, the events are
-    /// already durable in the DuckDB table (and visible through `events_all`),
-    /// and the next flush writes them to Parquet even if no new event arrives.
-    ///
-    /// Compaction runs after the tier lock is released: it only reads immutable
-    /// files and takes the lock just for the final swap (F-07).
+    /// Blocking. Takes only the writer connection, not the tier lock: the batch
+    /// is one transaction that adds rows to one tier, so a query sees all of it
+    /// or none.
     ///
     /// # Errors
     ///
-    /// Returns an error if the DuckDB insert or the Parquet write fails.
-    pub fn flush(&self) -> Result<usize, BufferError> {
-        // Nothing buffered and nothing stranded in the hot table: do not queue
-        // for the exclusive lock just to find that out.
-        if self.events.lock().is_empty() && !self.hot_dirty.load(Ordering::Acquire) {
+    /// Returns an error if the insert fails. The events are back in the buffer.
+    pub fn commit(&self) -> Result<usize, BufferError> {
+        if self.events.lock().is_empty() {
             return Ok(0);
         }
-
-        let (flushed, touched) = self.flush_exclusive()?;
-        self.compact(&touched);
-        if flushed > 0 {
-            tracing::debug!(count = flushed, "Flushed events to Parquet");
+        let conn = self.conn.lock();
+        // Drained only once the connection is held, so events waiting for a slow
+        // writer still count against `max_buffered`.
+        let events = std::mem::take(&mut *self.events.lock());
+        if events.is_empty() {
+            return Ok(0);
         }
-        Ok(flushed)
+        if let Err(e) = insert_events(&conn, &events) {
+            drop(conn);
+            self.restore(events);
+            self.commit_failures.fetch_add(1, Ordering::Relaxed);
+            return Err(BufferError::Insert(e));
+        }
+        self.hot_dirty.store(true, Ordering::Release);
+        Ok(events.len())
     }
 
-    /// Flush on the way out. Safe to call after the server has stopped
-    /// accepting requests and drained the ones in flight (SI-03).
+    /// Commit, then move the hot table to Parquet. Returns the rows moved.
+    ///
+    /// If the Parquet write fails the rows stay in the hot table, durable and
+    /// visible through `events_all`, and the next flush retries them.
+    ///
+    /// Compaction runs after the tier lock is released: it only reads immutable
+    /// files and takes the lock just for the final swap.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the commit or the Parquet write fails.
+    pub fn flush(&self) -> Result<usize, BufferError> {
+        self.commit()?;
+        if !self.hot_dirty.load(Ordering::Acquire) {
+            return Ok(0);
+        }
+        let report = self.move_to_parquet()?;
+        self.compact(&report.touched);
+        if report.flushed > 0 {
+            tracing::debug!(count = report.flushed, "Moved events to Parquet");
+        }
+        Ok(report.flushed)
+    }
+
+    /// Flush on the way out. Safe to call after the server has stopped accepting
+    /// requests and drained the ones in flight. Idempotent.
     ///
     /// Closes the buffer first, so a request that somehow still arrives is
     /// refused with [`BufferError::Closed`] instead of being buffered after the
     /// final drain and lost. Then flushes until neither the buffer nor the hot
-    /// table holds anything, waiting out a periodic flush that is mid-flight
-    /// (it holds the same locks). Idempotent.
-    ///
-    /// Returns the number of events written to Parquet by this call.
+    /// table holds anything. Returns the number of events moved to Parquet.
     ///
     /// # Errors
     ///
-    /// Returns the first flush error. Events that could not reach Parquet are
-    /// still committed to the hot table, which survives the restart.
+    /// Returns the first error. Events that could not reach Parquet are still in
+    /// the hot table, which survives the restart.
     pub fn shutdown_flush(&self) -> Result<usize, BufferError> {
         self.closed.store(true, Ordering::Release);
-        // A periodic flush may be mid-flight with a drained batch the buffer no
-        // longer shows. It holds both locks, so waiting for them is how this
-        // call learns that batch has landed (or failed and set `hot_dirty`).
+        // A commit or flush may be mid-flight with events the buffer no longer
+        // shows. It holds these locks until they have landed.
         drop((self.tier_lock.write(), self.conn.lock()));
         let mut total = 0;
         for _ in 0..MAX_SHUTDOWN_ROUNDS {
             total += self.flush()?;
-            if self.events.lock().is_empty() && !self.hot_dirty.load(Ordering::Acquire) {
+            if self.is_empty() && !self.hot_dirty.load(Ordering::Acquire) {
                 break;
             }
         }
         Ok(total)
     }
 
-    /// The part of a flush that runs under the exclusive tier lock. Returns the
-    /// number of events written and the partitions that received a file.
-    fn flush_exclusive(&self) -> Result<(usize, Vec<(String, String)>), BufferError> {
-        // Taken before the connection lock, and in the same order by every
-        // reader, so the two locks cannot deadlock against each other. Held for
-        // the whole insert-and-copy sequence: between the Parquet write and the
-        // matching DELETE the same rows exist in both tiers, and a query that
-        // ran in that window would count them twice.
-        //
-        // The buffer is drained only after both locks are held: draining first
-        // left a batch outside the `max_buffered` accounting for as long as a
-        // long dashboard query kept the flusher waiting (SI-26).
+    /// The part of a flush that runs under the exclusive tier lock: between a
+    /// Parquet write and the matching `DELETE` the same rows are in both tiers.
+    fn move_to_parquet(&self) -> Result<FlushReport, BufferError> {
+        // The tier lock before the connection, as everywhere else, so the two
+        // cannot deadlock against each other.
         let _tier = self.tier_lock.write();
         let conn = self.conn.lock();
-
-        // Finish any flush a crash interrupted before inserting new rows: the
-        // recovery rule relies on the hot table holding only pre-crash data.
         if let Err(e) = self.storage.ensure_recovered(&conn) {
             tracing::error!(error = %e, "Could not check for interrupted flushes");
         }
-
-        let events: Vec<Event> = {
-            let mut buf = self.events.lock();
-            if buf.is_empty() && !self.hot_dirty.load(Ordering::Acquire) {
-                return Ok((0, Vec::new()));
-            }
-            std::mem::take(&mut *buf)
-        };
-
-        // Bulk-insert with DuckDB's Appender, which bypasses per-row SQL parsing.
-        //
-        // The appender borrows `conn`, so the insert runs inside a closure whose
-        // return ends that borrow — otherwise the connection cannot be released
-        // before restoring the buffer on failure.
-        //
-        // The whole batch is one explicit transaction. The appender commits
-        // whenever an internal chunk fills, so without it a failure part-way
-        // through would leave the earlier chunks durably inserted while
-        // `restore` puts every event back for the next attempt — silently
-        // duplicating everything up to the failure point.
-        let insert_result = if events.is_empty() {
-            Ok(())
-        } else {
-            (|| -> Result<(), duckdb::Error> {
-                conn.execute_batch("BEGIN TRANSACTION")?;
-                let mut appender = conn.appender("events")?;
-                for event in &events {
-                    // The timestamp is appended as a typed chrono value rather
-                    // than a formatted string. The old "%Y-%m-%d %H:%M:%S"
-                    // round-trip silently truncated every event to whole
-                    // seconds, which collapsed the ordering of events arriving
-                    // within the same second — exactly the ordering that
-                    // sessionize, window_funnel and sequence_match need.
-                    appender.append_row(duckdb::params![
-                        event.site_id,
-                        event.visitor_id,
-                        event.timestamp,
-                        event.event_name,
-                        event.pathname,
-                        event.hostname,
-                        event.referrer,
-                        event.referrer_source,
-                        event.utm_source,
-                        event.utm_medium,
-                        event.utm_campaign,
-                        event.utm_content,
-                        event.utm_term,
-                        event.browser,
-                        event.browser_version,
-                        event.os,
-                        event.os_version,
-                        event.device_type,
-                        event.screen_size,
-                        event.country_code,
-                        event.region,
-                        event.city,
-                        event.props,
-                        event.revenue_amount,
-                        event.revenue_currency,
-                    ])?;
-                }
-                appender.flush()?;
-                drop(appender);
-                conn.execute_batch("COMMIT")
-            })()
-        };
-
-        if let Err(e) = insert_result {
-            // Undo whatever the transaction had staged so the restored events
-            // are the only copy of the batch.
-            if let Err(rollback) = conn.execute_batch("ROLLBACK") {
-                tracing::error!(error = %rollback, "Could not roll back a failed event insert");
-            }
-            drop(conn);
-            self.restore(events);
-            return Err(BufferError::Insert(e));
-        }
-
-        // From here the events are durable in the hot table; anything that goes
-        // wrong now leaves them there for the next flush.
-        match self.storage.flush_events_deferred(&conn) {
-            Ok(report) => {
-                self.hot_dirty
-                    .store(report.deferred_partitions > 0, Ordering::Release);
-                Ok((report.flushed, report.touched))
-            }
-            Err(e) => {
-                self.hot_dirty.store(true, Ordering::Release);
-                Err(BufferError::Flush(e))
-            }
-        }
+        let report = self
+            .storage
+            .flush_events_deferred(&conn)
+            .map_err(BufferError::Flush)?;
+        self.hot_dirty
+            .store(report.deferred_partitions > 0, Ordering::Release);
+        Ok(report)
     }
 
     /// Compact the partitions a flush just wrote, outside the tier lock.
@@ -407,6 +315,55 @@ impl EventBuffer {
             }
         }
     }
+}
+
+/// Insert a batch as one transaction, with DuckDB's Appender.
+///
+/// The appender commits whenever an internal chunk fills, so without the
+/// explicit transaction a failure part-way through would leave earlier chunks
+/// behind while the caller puts every event back for a retry.
+fn insert_events(conn: &Connection, events: &[Event]) -> Result<(), duckdb::Error> {
+    let append = || -> Result<(), duckdb::Error> {
+        conn.execute_batch("BEGIN TRANSACTION")?;
+        let mut appender = conn.appender("events")?;
+        for event in events {
+            appender.append_row(duckdb::params![
+                event.site_id,
+                event.visitor_id,
+                event.timestamp,
+                event.event_name,
+                event.pathname,
+                event.hostname,
+                event.referrer,
+                event.referrer_source,
+                event.utm_source,
+                event.utm_medium,
+                event.utm_campaign,
+                event.utm_content,
+                event.utm_term,
+                event.browser,
+                event.browser_version,
+                event.os,
+                event.os_version,
+                event.device_type,
+                event.screen_size,
+                event.country_code,
+                event.region,
+                event.city,
+                event.props,
+                event.revenue_amount,
+                event.revenue_currency,
+            ])?;
+        }
+        appender.flush()?;
+        drop(appender);
+        conn.execute_batch("COMMIT")
+    };
+    append().inspect_err(|_| {
+        if let Err(rollback) = conn.execute_batch("ROLLBACK") {
+            tracing::error!(error = %rollback, "Could not roll back a failed event insert");
+        }
+    })
 }
 
 #[derive(Debug)]
@@ -506,24 +463,43 @@ mod tests {
     #[test]
     fn test_push_single_event() {
         let (buffer, _dir) = setup_buffer(100);
-        let result = buffer.push(make_test_event("example.com", "/")).unwrap();
-        assert!(result.is_none(), "should not flush below threshold");
+        buffer.push(make_test_event("example.com", "/")).unwrap();
         assert_eq!(buffer.len(), 1);
     }
 
-    #[test]
-    fn test_push_triggers_flush_at_threshold() {
+    #[tokio::test]
+    async fn test_reaching_the_threshold_asks_for_a_commit() {
         let (buffer, _dir) = setup_buffer(3);
+        let soon = std::time::Duration::from_millis(20);
+        for _ in 0..2 {
+            buffer.push(make_test_event("example.com", "/")).unwrap();
+        }
+        assert!(
+            tokio::time::timeout(soon, buffer.commit_due())
+                .await
+                .is_err()
+        );
         buffer.push(make_test_event("example.com", "/")).unwrap();
-        buffer
-            .push(make_test_event("example.com", "/about"))
-            .unwrap();
-        let result = buffer
-            .push(make_test_event("example.com", "/contact"))
-            .unwrap();
+        tokio::time::timeout(soon, buffer.commit_due())
+            .await
+            .expect("the third event makes a commit due");
+    }
 
-        assert_eq!(result, Some(3));
+    #[test]
+    fn test_a_commit_makes_events_durable_and_queryable_without_parquet() {
+        let (buffer, dir) = setup_buffer(100);
+        crate::storage::schema::setup_query_view(&buffer.conn().lock(), dir.path()).unwrap();
+        buffer.push(make_test_event("example.com", "/")).unwrap();
+        assert_eq!(buffer.commit().unwrap(), 1);
         assert!(buffer.is_empty());
+        let visible: i64 = buffer
+            .conn()
+            .lock()
+            .query_row("SELECT COUNT(*) FROM events_all", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(visible, 1);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert_eq!(buffer.commit().unwrap(), 0, "nothing left to commit");
     }
 
     #[test]
@@ -609,9 +585,9 @@ mod tests {
             let conn = buffer.conn().lock();
             conn.execute_batch("DROP TABLE events").unwrap();
         }
-        // Each pair triggers a failing flush whose events are restored.
         for _ in 0..10 {
             let _ = buffer.push(make_test_event("example.com", "/"));
+            let _ = buffer.commit();
         }
         assert!(
             buffer.len() <= 4,
@@ -720,7 +696,7 @@ mod tests {
 }
 
 /// Failure-path, shutdown and tiering tests that need a real file-backed
-/// database and separate reader connections (L28).
+/// database and separate reader connections.
 #[cfg(test)]
 mod tiering_tests {
     use super::*;
@@ -800,62 +776,58 @@ mod tiering_tests {
     }
 
     #[test]
-    fn test_a_failed_threshold_flush_does_not_fail_the_request() {
-        // F-12 / SI-26: the push that tipped the threshold used to return Err
-        // although its event was safely restored, so the client saw a 5xx and
-        // retried a duplicate. Reproduced before the fix: `push` returned
-        // Err(Insert(..)).
+    fn test_a_failed_commit_keeps_the_events_for_the_next_one() {
         let r = rig(2, 0, 0);
         r.writer.lock().execute_batch("DROP TABLE events").unwrap();
-        assert!(r.buffer.push(event("a.com", 0, "/1")).unwrap().is_none());
-        let tipped = r.buffer.push(event("a.com", 1, "/2"));
-        assert!(matches!(tipped, Ok(None)), "{tipped:?}");
-        assert_eq!(r.buffer.len(), 2, "both events are retained for the retry");
-        assert_eq!(r.buffer.flush_failures.load(Ordering::Relaxed), 1);
+        r.buffer.push(event("a.com", 0, "/1")).unwrap();
+        r.buffer.push(event("a.com", 1, "/2")).unwrap();
+        assert!(r.buffer.commit().is_err());
+        assert_eq!(r.buffer.len(), 2);
+        assert_eq!(r.buffer.commit_failures.load(Ordering::Relaxed), 1);
+
+        crate::storage::schema::init_schema(&r.writer.lock()).unwrap();
+        assert_eq!(r.buffer.commit().unwrap(), 2);
+        assert_eq!(count(&r.writer.lock(), "events"), 2, "once each");
     }
 
     #[test]
-    fn test_a_failed_parquet_stage_keeps_the_event_and_is_retried_without_new_traffic() {
-        // The event commits to the hot table, the Parquet stage then fails. The
-        // request must succeed, and the stranded rows must reach Parquet on a
-        // later flush even though the buffer is empty by then (SI-26: `flush`
-        // returned early on an empty buffer).
+    fn test_a_failed_parquet_stage_keeps_the_rows_and_is_retried_without_new_traffic() {
         let r = rig(2, 0, 0);
         // A plain file where the site directory must go makes the stage fail.
         std::fs::write(r.events_dir.join("site_id=a.com"), b"squatter").unwrap();
-
         r.buffer.push(event("a.com", 0, "/1")).unwrap();
-        let tipped = r.buffer.push(event("a.com", 1, "/2"));
-        assert!(matches!(tipped, Ok(None)), "{tipped:?}");
-        assert_eq!(r.buffer.flush_failures.load(Ordering::Relaxed), 1);
+        r.buffer.push(event("a.com", 1, "/2")).unwrap();
+
+        assert!(r.buffer.flush().is_err());
         assert!(r.buffer.is_empty());
-        assert_eq!(
-            count(&r.writer.lock(), "events"),
-            2,
-            "durable in the hot table"
-        );
-        assert_eq!(
-            count(&r.writer.lock(), "events_all"),
-            2,
-            "and still queryable"
-        );
+        assert_eq!(count(&r.writer.lock(), "events"), 2, "durable");
+        assert_eq!(count(&r.writer.lock(), "events_all"), 2, "and queryable");
 
         // The buffer is empty; a periodic flush must still retry.
-        assert!(
-            r.buffer.flush().is_err(),
-            "still blocked: the squatter remains"
-        );
+        assert!(r.buffer.flush().is_err(), "the squatter remains");
         std::fs::remove_file(r.events_dir.join("site_id=a.com")).unwrap();
         assert_eq!(r.buffer.flush().unwrap(), 2);
         assert_eq!(count(&r.writer.lock(), "events"), 0);
         assert_eq!(count(&r.writer.lock(), "events_all"), 2);
-        // And once drained, an empty flush is a no-op again.
         assert_eq!(r.buffer.flush().unwrap(), 0);
     }
 
     #[test]
+    fn test_rows_left_by_a_previous_run_reach_parquet_without_new_traffic() {
+        let r = rig(1000, 0, 0);
+        r.writer
+            .lock()
+            .execute_batch(
+                "INSERT INTO events (site_id, visitor_id, timestamp, event_name, pathname)
+                 VALUES ('a.com', 'v', TIMESTAMP '2024-01-15 10:00:00', 'pageview', '/')",
+            )
+            .unwrap();
+        assert_eq!(r.buffer.flush().unwrap(), 1);
+    }
+
+    #[test]
     fn test_shutdown_flush_writes_everything_and_refuses_later_events() {
-        // SI-03 (buffer side).
+        //
         let r = rig(1000, 0, 0);
         for i in 0..5 {
             r.buffer.push(event("a.com", i, "/x")).unwrap();
@@ -901,7 +873,7 @@ mod tiering_tests {
 
     #[test]
     fn test_compaction_runs_outside_the_tier_lock_and_queries_stay_exact() {
-        // End to end with real reader connections: pushes flush on every event
+        // End to end with real reader connections: each event is flushed on its own
         // and compact every three files while a reader counts `events_all`.
         // A count that ever drops means a window with rows in neither tier; one
         // above what was pushed means rows in both.
@@ -925,6 +897,7 @@ mod tiering_tests {
                 for i in 0..40u32 {
                     pushed.fetch_add(1, Ordering::SeqCst);
                     buffer.push(event("a.com", i, "/x")).unwrap();
+                    buffer.flush().unwrap();
                 }
                 done.store(true, Ordering::SeqCst);
             })
@@ -935,7 +908,7 @@ mod tiering_tests {
         while !done.load(Ordering::SeqCst) {
             let n = {
                 let _tier = r.tier.read();
-                count(&readers.acquire().lock(), "events_all")
+                count(&readers.acquire(), "events_all")
             };
             let ceiling = i64::try_from(pushed.load(Ordering::SeqCst)).unwrap();
             assert!(n <= ceiling, "saw {n} rows but only {ceiling} were pushed");
@@ -948,7 +921,7 @@ mod tiering_tests {
         }
         producer.join().unwrap();
         assert!(queries > 0);
-        assert_eq!(count(&readers.acquire().lock(), "events_all"), 40);
+        assert_eq!(count(&readers.acquire(), "events_all"), 40);
 
         let files: Vec<_> =
             std::fs::read_dir(r.events_dir.join("site_id=a.com").join("date=2024-01-15"))

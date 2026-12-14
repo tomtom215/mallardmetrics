@@ -1,5 +1,6 @@
 use crate::api::admin;
 use crate::api::auth;
+use crate::api::export;
 use crate::api::stats;
 use crate::api::{segments, share};
 use crate::dashboard;
@@ -34,12 +35,8 @@ pub const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 
 /// Request counts and latency, recorded for every HTTP request.
 ///
-/// The `/metrics` endpoint previously exported only internal counters —
-/// buffered events, cache hits, login failures — and nothing at all about the
-/// traffic the process was actually serving. An operator could not answer "is
-/// the dashboard slow?", "are we returning 500s?" or "how much load is this?"
-/// without a separate reverse-proxy exporter, which the single-binary,
-/// no-dependencies deployment is specifically meant to avoid.
+/// So that `/metrics` can answer "is the dashboard slow?" and "are we
+/// returning 500s?" without a separate exporter in front.
 ///
 /// Counts are kept by status class rather than by route: a per-route label set
 /// would be unbounded, because `/{*path}` matches anything a crawler asks for.
@@ -125,7 +122,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // DELETE only.
         .route("/segments/{id}", post(segments::update_segment))
         .route("/segments/{id}", delete(segments::delete_segment))
-        .route("/admin/export/parquet", get(stats::export_parquet))
+        .route("/admin/export/parquet", get(export::export_parquet))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             auth::require_admin_auth,
@@ -145,7 +142,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // One parameterised route replaces six near-identical handlers and
         // exposes every dimension the ingest path collects.
         .route("/stats/breakdown/{dimension}", get(stats::get_breakdown))
-        .route("/stats/export", get(stats::get_export))
+        .route("/stats/export", get(export::get_export))
         .route("/stats/funnel", get(stats::get_funnel))
         .route("/stats/retention", get(stats::get_retention))
         .route("/stats/sequences", get(stats::get_sequences))
@@ -232,12 +229,13 @@ async fn add_security_headers(mut response: Response) -> Response {
     }
     headers.insert(
         "permissions-policy",
-        HeaderValue::from_static("geolocation=(), microphone=(), camera=(), interest-cohort=()"),
+        HeaderValue::from_static("geolocation=(), microphone=(), camera=()"),
     );
-    // Browsers only honour HSTS over HTTPS, so this is inert on plain HTTP.
+    // Browsers only honour HSTS over HTTPS, so this is inert on plain HTTP. Not
+    // `includeSubDomains`: that decides for hosts which are not ours.
     headers.insert(
         "strict-transport-security",
-        HeaderValue::from_static("max-age=31536000; includeSubDomains; preload"),
+        HeaderValue::from_static("max-age=31536000"),
     );
 
     if status == StatusCode::TOO_MANY_REQUESTS && !headers.contains_key("retry-after") {
@@ -304,15 +302,16 @@ async fn robots_txt() -> impl axum::response::IntoResponse {
 
 /// GET /.well-known/security.txt — RFC 9116 vulnerability reporting policy.
 async fn security_txt() -> impl axum::response::IntoResponse {
+    // Required, and must not be in the past or more than a year ahead. The
+    // contact is valid for as long as the project is, so it moves with the clock.
+    let expires = chrono::Utc::now().date_naive() + chrono::Days::new(180);
     (
         [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-        "# Mallard Metrics — security vulnerability reporting\n\
-         # Do NOT open a public GitHub issue for security vulnerabilities.\n\
-         # Use the private security advisory form linked below.\n\
-         # See also: SECURITY.md in the repository root.\n\
-         Contact: https://github.com/tomtom215/mallardmetrics/security/advisories/new\n\
-         Expires: 2027-01-01T00:00:00.000Z\n\
-         Preferred-Languages: en\n",
+        format!(
+            "Contact: https://github.com/tomtom215/mallardmetrics/security/advisories/new\n\
+             Expires: {expires}T00:00:00Z\n\
+             Preferred-Languages: en\n"
+        ),
     )
 }
 
@@ -348,7 +347,7 @@ async fn pixel_track(
     headers: axum::http::HeaderMap,
     axum::extract::Query(params): axum::extract::Query<crate::ingest::handler::PixelParams>,
 ) -> impl axum::response::IntoResponse {
-    crate::ingest::handler::process_pixel_event(&state, &headers, peer, params).await;
+    crate::ingest::handler::process_pixel_event(&state, &headers, peer, params);
 
     (
         StatusCode::OK,
@@ -363,10 +362,7 @@ async fn pixel_track(
 
 /// Build the CORS layer for dashboard and stats routes.
 ///
-/// `dashboard_origin` is validated at startup, so an unparsable value can no
-/// longer reach this function — it used to fall back to `*`, which tower-http
-/// rejects alongside `Allow-Credentials: true`, turning a config typo into a
-/// panic on the first cross-origin request.
+/// `dashboard_origin` is validated at startup.
 fn build_dashboard_cors(dashboard_origin: Option<&str>) -> CorsLayer {
     dashboard_origin
         .and_then(|o| o.parse::<HeaderValue>().ok())
@@ -394,22 +390,64 @@ async fn health_check() -> &'static str {
     "ok"
 }
 
+/// The result of looking at the database, shared by every health endpoint.
+#[derive(Debug, Clone, Copy)]
+struct Health {
+    ready: bool,
+    cold_tier: crate::storage::schema::ColdTierStatus,
+}
+
+/// At most one database check at a time, at most once a second.
+///
+/// The health endpoints are public. If each request queried the database, a
+/// burst of them behind one slow query would use up the thread pool that login
+/// and every report need.
+#[derive(Default)]
+pub struct HealthCheck(tokio::sync::Mutex<Option<(std::time::Instant, Health)>>);
+
+impl HealthCheck {
+    async fn check(&self, state: &AppState) -> Health {
+        const FRESH: std::time::Duration = std::time::Duration::from_secs(1);
+        // Waiting here costs an async task, not a thread.
+        let mut last = self.0.lock().await;
+        if let Some((at, health)) = *last
+            && at.elapsed() < FRESH
+        {
+            return health;
+        }
+        let Some(conn) = state.readers.try_acquire() else {
+            // Every connection is running a query, so the database is working.
+            return last.map_or(
+                Health {
+                    ready: true,
+                    cold_tier: crate::storage::schema::ColdTierStatus::Healthy,
+                },
+                |(_, health)| health,
+            );
+        };
+        let events_dir = state.events_dir.clone();
+        let health = tokio::task::spawn_blocking(move || Health {
+            ready: conn
+                .execute_batch("SELECT 1 FROM events_all LIMIT 0")
+                .is_ok(),
+            cold_tier: crate::storage::schema::cold_tier_status(&conn, &events_dir),
+        })
+        .await
+        .unwrap_or(Health {
+            ready: false,
+            cold_tier: crate::storage::schema::ColdTierStatus::Degraded,
+        });
+        *last = Some((std::time::Instant::now(), health));
+        health
+    }
+}
+
 /// GET /health/ready — readiness.
 ///
 /// 200 once DuckDB is reachable and `events_all` is queryable, 503 otherwise,
 /// so an orchestrator holds traffic until the instance can actually serve.
 async fn readiness_check(State(state): State<Arc<AppState>>) -> Response {
-    let readers = state.readers.clone();
-    let ok = tokio::task::spawn_blocking(move || {
-        let conn = readers.acquire();
-        let guard = conn.lock();
-        guard
-            .execute_batch("SELECT 1 FROM events_all LIMIT 0")
-            .is_ok()
-    })
-    .await
-    .unwrap_or(false);
-
+    let ok = state.health.check(&state).await.ready;
     if ok {
         axum::response::IntoResponse::into_response((StatusCode::OK, "ready"))
     } else {
@@ -430,15 +468,7 @@ async fn detailed_health_check(State(state): State<Arc<AppState>>) -> Response {
     // A cold tier that the view does not read means reports silently omit
     // everything that has been flushed. That is an outage that looks healthy,
     // so it fails the check.
-    let cold_tier = {
-        let writer = state.buffer.conn().clone();
-        let events_dir = state.events_dir.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::storage::schema::cold_tier_status(&writer.lock(), &events_dir)
-        })
-        .await
-        .unwrap_or(crate::storage::schema::ColdTierStatus::Degraded)
-    };
+    let cold_tier = state.health.check(&state).await.cold_tier;
     let degraded = cold_tier == crate::storage::schema::ColdTierStatus::Degraded;
     let status = if degraded {
         StatusCode::SERVICE_UNAVAILABLE
@@ -615,10 +645,10 @@ fn write_counters(out: &mut String, state: &AppState) {
     );
     metric(
         out,
-        "mallard_buffer_flush_failures_total",
-        "Flushes of the in-memory buffer that failed after retries inside push",
+        "mallard_commit_failures_total",
+        "Commits of buffered events to the database that failed and will be retried",
         "counter",
-        state.buffer.flush_failures.load(Ordering::Relaxed),
+        state.buffer.commit_failures.load(Ordering::Relaxed),
     );
     metric(
         out,
@@ -764,7 +794,7 @@ async fn prometheus_metrics(
 // ── Listener ─────────────────────────────────────────────────────────────
 
 /// How long a client may take to send the head of a request, and how long a
-/// keep-alive connection may sit idle between requests (SI-14).
+/// keep-alive connection may sit idle between requests.
 ///
 /// `axum::serve` sets no timer, so a connection that sent nothing, or sent half
 /// a request line every few minutes (slowloris), was held open for as long as
@@ -935,6 +965,8 @@ mod tests {
         std::fs::create_dir_all(&partition).unwrap();
         std::fs::write(partition.join("0001.parquet"), b"not parquet").unwrap();
 
+        // Longer than one check's result is reused for.
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
         let response = build_router(state)
             .oneshot(get("/health/detailed"))
             .await
@@ -1008,7 +1040,7 @@ mod tests {
         assert!(text.contains("mallard_last_flush_success_timestamp_seconds 1700000000"));
         assert!(text.contains("mallard_process_start_time_seconds"));
         assert!(text.contains("mallard_rate_limiter_evictions_total 0"));
-        assert!(text.contains("mallard_buffer_flush_failures_total 0"));
+        assert!(text.contains("mallard_commit_failures_total 0"));
     }
 
     #[test]
@@ -1170,19 +1202,13 @@ mod tests {
     async fn test_breakdown_route_accepts_every_dimension() {
         let (state, _dir) = state_builder().build();
         for slug in crate::query::breakdowns::Dimension::SLUGS {
-            let dim = crate::query::breakdowns::Dimension::from_slug(slug).unwrap();
             let response = build_router(Arc::clone(&state))
                 .oneshot(get(&format!(
                     "/api/stats/breakdown/{slug}?site_id=test.com&period=30d"
                 )))
                 .await
                 .unwrap();
-            let expected = if dim.requires_behavioral() && !state.behavioral.is_loaded() {
-                StatusCode::SERVICE_UNAVAILABLE
-            } else {
-                StatusCode::OK
-            };
-            assert_eq!(response.status(), expected, "dimension {slug}");
+            assert_eq!(response.status(), StatusCode::OK, "dimension {slug}");
         }
     }
 
@@ -1329,7 +1355,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_hsts_is_preload_eligible() {
+    async fn test_hsts_covers_this_host_only() {
         let (state, _dir) = state_builder().build();
         let response = build_router(state).oneshot(get("/health")).await.unwrap();
         let hsts = response
@@ -1338,8 +1364,7 @@ mod tests {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
         assert!(hsts.contains("max-age=31536000"));
-        assert!(hsts.contains("includeSubDomains"));
-        assert!(hsts.contains("preload"));
+        assert!(!hsts.contains("includeSubDomains"));
     }
 
     #[tokio::test]

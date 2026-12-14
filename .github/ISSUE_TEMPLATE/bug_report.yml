@@ -66,17 +66,17 @@ body:
     attributes:
       label: Rust version (if building from source)
       description: Output of `rustc --version`
-      placeholder: "rustc 1.98.0 (…)"
+      placeholder: "rustc 1.100.1 (…)"
 
   - type: input
     id: behavioral
     attributes:
-      label: Behavioral extension version (funnels, retention, sessions, flow)
+      label: Behavioral extension version (funnels, retention, sequences, flow)
       description: >-
         The `behavioral_version` field of `GET /health/detailed`. `null` means the
         extension is not loaded, which is itself worth reporting with your platform
         (the extension is not published for musl/Alpine).
-      placeholder: "0.10.0"
+      placeholder: "0.12.0"
 
   - type: dropdown
     id: deployment
@@ -89,7 +89,6 @@ body:
         - Release binary archive (`*-unknown-linux-gnu`)
         - Binary from source (`cargo build --release`)
         - VPS via deploy/setup.sh
-        - Fly.io
     validations:
       required: true
 

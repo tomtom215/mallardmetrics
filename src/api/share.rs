@@ -209,16 +209,17 @@ impl ShareLinkStore {
 
     /// The store backed by `<data_dir>/share_links.json`.
     ///
-    /// An unreadable file is moved aside and the store starts empty, which
-    /// authorises nothing: it fails closed.
-    pub fn load(data_dir: &FsPath) -> Self {
-        let list = JsonList::load(data_dir.join("share_links.json"), "share_links.json");
+    /// # Errors
+    ///
+    /// When the file exists but cannot be read.
+    pub fn load(data_dir: &FsPath) -> std::io::Result<Self> {
+        let list = JsonList::load(data_dir.join("share_links.json"))?;
         let store = Self::with(list);
         let count = store.list.read(<[ShareLink]>::len);
         if count > 0 {
             tracing::info!(count, "Loaded share links from disk");
         }
-        store
+        Ok(store)
     }
 
     fn with(list: JsonList<ShareLink>) -> Self {
@@ -282,7 +283,7 @@ impl ShareLinkStore {
             label,
             site_id: site_id.to_string(),
             segment_name: segment.map(|s| s.name.clone()),
-            filters: segment.map(|s| s.filters.clone()).unwrap_or_default(),
+            filters: segment.map_or_default(|s| s.filters.clone()),
             created_at: now,
             expires_at,
             last_used_at: None,
@@ -463,8 +464,15 @@ impl ShareState {
     }
 
     /// State backed by `share_links.json` and `segments.json` in `data_dir`.
-    pub fn load(data_dir: &FsPath) -> Self {
-        Self::with(ShareLinkStore::load(data_dir), SegmentStore::load(data_dir))
+    ///
+    /// # Errors
+    ///
+    /// When either file exists but cannot be read.
+    pub fn load(data_dir: &FsPath) -> std::io::Result<Self> {
+        Ok(Self::with(
+            ShareLinkStore::load(data_dir)?,
+            SegmentStore::load(data_dir)?,
+        ))
     }
 
     fn with(links: ShareLinkStore, segments: SegmentStore) -> Self {
@@ -481,9 +489,9 @@ impl ShareState {
     #[cfg(any(test, feature = "testing"))]
     #[must_use]
     pub fn with_limits(mut self, per_link: u32, global: u32, failures: u32) -> Self {
-        self.link_limiter = RateLimiter::new(per_link, LIMITER_KEYS);
-        self.global_limiter = RateLimiter::new(global, 1);
-        self.failure_limiter = RateLimiter::new(failures, LIMITER_KEYS);
+        self.link_limiter = RateLimiter::new(per_link, LIMITER_KEYS).without_refill();
+        self.global_limiter = RateLimiter::new(global, 1).without_refill();
+        self.failure_limiter = RateLimiter::new(failures, LIMITER_KEYS).without_refill();
         self
     }
 }
@@ -1121,7 +1129,7 @@ mod tests {
     #[test]
     fn test_revocation_holds_even_when_the_write_fails() {
         let dir = tempfile::tempdir().unwrap();
-        let s = ShareLinkStore::load(dir.path());
+        let s = ShareLinkStore::load(dir.path()).unwrap();
         let (link, token) = s.create("l", "a.com", None, None, now()).unwrap();
         // Replace the file's directory entry so the next write cannot happen.
         std::fs::remove_file(dir.path().join("share_links.json")).unwrap();
@@ -1250,7 +1258,7 @@ mod tests {
     #[test]
     fn test_hashes_only_on_disk_and_owner_only() {
         let dir = tempfile::tempdir().unwrap();
-        let s = ShareLinkStore::load(dir.path());
+        let s = ShareLinkStore::load(dir.path()).unwrap();
         let (link, token) = s.create("l", "a.com", None, None, now()).unwrap();
         let path = dir.path().join("share_links.json");
         let text = std::fs::read_to_string(&path).unwrap();
@@ -1274,20 +1282,22 @@ mod tests {
     fn test_links_survive_a_restart() {
         let dir = tempfile::tempdir().unwrap();
         let (link, token) = ShareLinkStore::load(dir.path())
+            .unwrap()
             .create("l", "a.com", None, Some(3), now())
             .unwrap();
-        let again = ShareLinkStore::load(dir.path());
+        let again = ShareLinkStore::load(dir.path()).unwrap();
         assert_eq!(again.resolve(&token, now()).unwrap().id, link.id);
     }
 
     #[test]
     fn test_revocation_survives_a_restart() {
         let dir = tempfile::tempdir().unwrap();
-        let s = ShareLinkStore::load(dir.path());
+        let s = ShareLinkStore::load(dir.path()).unwrap();
         let (link, token) = s.create("l", "a.com", None, None, now()).unwrap();
         s.revoke(&link.id, now()).unwrap();
         assert!(
             ShareLinkStore::load(dir.path())
+                .unwrap()
                 .resolve(&token, now())
                 .is_none()
         );
@@ -1296,10 +1306,10 @@ mod tests {
     #[test]
     fn test_corrupt_store_fails_closed_and_is_preserved() {
         let dir = tempfile::tempdir().unwrap();
-        let s = ShareLinkStore::load(dir.path());
+        let s = ShareLinkStore::load(dir.path()).unwrap();
         let (_, token) = s.create("l", "a.com", None, None, now()).unwrap();
         std::fs::write(dir.path().join("share_links.json"), b"][ garbage").unwrap();
-        let again = ShareLinkStore::load(dir.path());
+        let again = ShareLinkStore::load(dir.path()).unwrap();
         assert!(
             again.resolve(&token, now()).is_none(),
             "an unreadable store authorises nothing"
@@ -1320,16 +1330,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let stale = dir.path().join("share_links.tmp.123.4");
         std::fs::write(&stale, b"x").unwrap();
-        let _ = ShareLinkStore::load(dir.path());
+        let _ = ShareLinkStore::load(dir.path()).unwrap();
         assert!(!stale.exists());
     }
 
     #[test]
     fn test_failed_create_is_not_live() {
-        let dir = tempfile::tempdir().unwrap();
-        let blocker = dir.path().join("blocker");
-        std::fs::write(&blocker, b"x").unwrap();
-        let s = ShareLinkStore::load(&blocker);
+        let (_guard, s) =
+            crate::test_support::then_unwritable(|dir| ShareLinkStore::load(dir).unwrap());
         assert!(matches!(
             s.create("l", "a.com", None, None, now()),
             Err(ShareError::Io(_))
@@ -1340,7 +1348,7 @@ mod tests {
     #[test]
     fn test_last_use_is_recorded_and_persisted_on_demand() {
         let dir = tempfile::tempdir().unwrap();
-        let s = ShareLinkStore::load(dir.path());
+        let s = ShareLinkStore::load(dir.path()).unwrap();
         let (link, _) = s.create("l", "a.com", None, None, now()).unwrap();
         assert!(s.list()[0].last_used_at.is_none());
         let used = now() + ChronoDuration::minutes(5);
@@ -1348,7 +1356,7 @@ mod tests {
         assert_eq!(s.list()[0].last_used_at, Some(used));
         s.flush_use_times().unwrap();
         assert_eq!(
-            ShareLinkStore::load(dir.path()).list()[0].last_used_at,
+            ShareLinkStore::load(dir.path()).unwrap().list()[0].last_used_at,
             Some(used)
         );
     }

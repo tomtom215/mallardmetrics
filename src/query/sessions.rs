@@ -1,11 +1,8 @@
 //! The one definition of a session, shared by every query that reports on them.
 //!
-//! Session metrics (`/stats/main`, `/stats/sessions`) and the entry/exit page
-//! breakdowns used to carry their own copies of the `sessionize` SQL, and the
-//! copies disagreed: one sessionised every event, the other only pageviews, so
-//! the two endpoints reported different session counts for the same site. They
-//! also applied filters *before* sessionising, which cut visits into pieces.
-//! Everything now builds on [`per_session_cte`].
+//! Plain SQL on purpose. The `behavioral` extension has a `sessionize` that gives
+//! the same answer (a test compares them), but it is downloaded at run time, and
+//! visits and bounce rate must work without it.
 //!
 //! # Definitions
 //!
@@ -41,7 +38,8 @@
 //! `StatsParams` handling in `api::stats`); callers must not run these
 //! queries on rounded data.
 
-use super::QueryScope;
+use super::breakdowns::Dimension;
+use super::{Filter, QueryScope, UNKNOWN_VALUE};
 
 /// Window used when the configured one fails validation.
 const FALLBACK_WINDOW: &str = "30 minutes";
@@ -51,12 +49,29 @@ const FALLBACK_WINDOW: &str = "30 minutes";
 /// It comes from operator configuration rather than request input and is
 /// validated at startup; it is re-checked here so a future caller cannot
 /// interpolate something arbitrary.
-fn window(scope: &QueryScope) -> &str {
+pub(super) fn window(scope: &QueryScope) -> &str {
     if scope.session_window_is_safe() {
         scope.session_window.as_str()
     } else {
         FALLBACK_WINDOW
     }
+}
+
+/// `from` with a `session_id` column that counts each visitor's sessions.
+///
+/// `from` is any relation with `visitor_id` and `timestamp`. The running total
+/// uses the default `RANGE` frame, which treats events with the same timestamp
+/// as one step. With `ROWS` the two window passes could order such events
+/// differently and put one of them in the session before.
+pub(super) fn numbered(from: &str, window: &str) -> String {
+    format!(
+        "(SELECT *, SUM(starts_session) OVER (
+                PARTITION BY visitor_id ORDER BY timestamp) AS session_id
+          FROM (SELECT *, CASE WHEN timestamp - LAG(timestamp) OVER (
+                              PARTITION BY visitor_id ORDER BY timestamp)
+                          <= INTERVAL '{window}' THEN 0 ELSE 1 END AS starts_session
+                FROM {from}))"
+    )
 }
 
 /// Event names the optional extras script sends in the background, with no
@@ -79,80 +94,138 @@ fn passive_sql_list() -> String {
         .join(", ")
 }
 
+/// Which rows of `per_visit` are counted sessions in the segment.
+pub(super) const COUNTED: &str = "page_count >= 1 AND matching_events >= 1";
+
 /// SQL beginning a `WITH` list with a `per_session` CTE, one row per counted
 /// session in the segment.
 ///
 /// `per_session` has: `visitor_id`, `session_id`, `event_count`,
 /// `interaction_count` (events other than [`PASSIVE_EVENTS`]), `page_count`,
-/// `duration_secs`, `entry_page`, `exit_page`. The caller supplies the
+/// `duration_secs`, `entry_page`, `exit_page`, and `matching_events` and
+/// `matching_pageviews`, those inside the segment. It selects from `per_visit`,
+/// which also has the sessions that are not counted. The caller supplies the
 /// statement that follows, e.g. `SELECT COUNT(*) FROM per_session`.
 ///
-/// Bind with [`per_session_params`]. The order differs by mode: when filters
-/// select sessions the segment expression sits in the `SELECT` list, so its
-/// values come first; when they cut events it sits in the `WHERE`, after the
-/// range.
+/// Bind with [`per_session_params`].
 pub fn per_session_cte(scope: &QueryScope) -> String {
-    let events = scope.events();
+    visits_cte(scope, None)
+}
+
+/// [`per_session_cte`], with each visit's value of `source` as `source_value`
+/// when given. That must be a dimension that says where a visit came from.
+///
+/// The source of a visit is taken from its first event that has one, like in
+/// [`QueryScope::events`], but here it costs no sort of its own.
+pub(super) fn visits_cte(scope: &QueryScope, source: Option<Dimension>) -> String {
+    let range = QueryScope::range_clause();
+    let passive = passive_sql_list();
+    let (by_source, by_event) = split(scope);
+    let needs_source = !by_source.is_empty() || source.is_some();
+
     // Selecting sessions evaluates the segment per event and keeps any session
     // with a match; cutting events applies it in the WHERE, so sessions form
-    // only from events inside it. Either way `in_segment` exists for the HAVING.
-    let (in_segment, cut) = if scope.cuts_events() {
-        ("TRUE".to_string(), format!(" AND {}", scope.filter_expr()))
+    // only from events inside it.
+    let (from, row_columns, visit_columns, having) = if needs_source {
+        // The rows reach back before the range, for the source only: `in_range`
+        // keeps the earlier ones out of every figure.
+        let first = |value: &str, otherwise: &str| {
+            format!(
+                "COALESCE(ARG_MIN({value}, timestamp) FILTER (WHERE sourced), {otherwise}({value}))"
+            )
+        };
+        let value = source.map_or("''", Dimension::expression);
+        (
+            scope.visit_rows(),
+            format!(
+                "{} AS in_segment, COALESCE({}, FALSE) AS from_source, sourced,
+                 COALESCE({value}, '{UNKNOWN_VALUE}') AS source_value,
+                 {range} AS in_range",
+                all_of(&by_event),
+                all_of(&by_source),
+            ),
+            format!(", {} AS source_value", first("source_value", "ANY_VALUE")),
+            format!("HAVING {}", first("from_source", "BOOL_OR")),
+        )
     } else {
-        (scope.filter_expr(), String::new())
+        let (in_segment, cut) = if scope.cuts_events() {
+            ("TRUE", format!(" AND {}", scope.filter_expr()))
+        } else {
+            (&*scope.filter_expr(), String::new())
+        };
+        (
+            format!("{} WHERE {range}{cut}", scope.events()),
+            format!("{in_segment} AS in_segment, TRUE AS in_range"),
+            String::new(),
+            String::new(),
+        )
     };
     format!(
         "WITH scoped AS (
-             SELECT visitor_id, timestamp, event_name, pathname,
-                    {segment} AS in_segment
-             FROM {events} WHERE {range}{cut}
+             SELECT visitor_id, timestamp, event_name, pathname, {row_columns} FROM {from}
          ),
-         sessionized AS (
-             SELECT *, sessionize(timestamp, INTERVAL '{window}') OVER (
-                 PARTITION BY visitor_id ORDER BY timestamp) AS session_id
-             FROM scoped
+         per_visit AS (
+             SELECT visitor_id, session_id,
+                    COUNT(*) FILTER (WHERE in_range AND in_segment) AS matching_events,
+                    COUNT(*) FILTER (WHERE in_range AND in_segment AND event_name = 'pageview')
+                        AS matching_pageviews,
+                    COUNT(*) FILTER (WHERE in_range) AS event_count,
+                    COUNT(*) FILTER (WHERE in_range AND event_name NOT IN ({passive}))
+                        AS interaction_count,
+                    COUNT(*) FILTER (WHERE in_range AND event_name = 'pageview') AS page_count,
+                    EXTRACT(EPOCH FROM (MAX(timestamp) FILTER (WHERE in_range)
+                                      - MIN(timestamp) FILTER (WHERE in_range))) AS duration_secs,
+                    MIN_BY(pathname, timestamp)
+                        FILTER (WHERE in_range AND event_name = 'pageview') AS entry_page,
+                    MAX_BY(pathname, timestamp)
+                        FILTER (WHERE in_range AND event_name = 'pageview') AS exit_page
+                    {visit_columns}
+             FROM {sessions}
+             GROUP BY visitor_id, session_id {having}
          ),
          per_session AS (
-             SELECT visitor_id, session_id,
-                    COUNT(*) AS event_count,
-                    COUNT(*) FILTER (WHERE event_name NOT IN ({passive}))
-                        AS interaction_count,
-                    COUNT(*) FILTER (WHERE event_name = 'pageview') AS page_count,
-                    EXTRACT(EPOCH FROM (MAX(timestamp) - MIN(timestamp))) AS duration_secs,
-                    MIN_BY(pathname, timestamp) FILTER (WHERE event_name = 'pageview')
-                        AS entry_page,
-                    MAX_BY(pathname, timestamp) FILTER (WHERE event_name = 'pageview')
-                        AS exit_page
-             FROM sessionized
-             GROUP BY visitor_id, session_id
-             HAVING COUNT(*) FILTER (WHERE event_name = 'pageview') >= 1
-                AND bool_or(in_segment)
+             SELECT * FROM per_visit WHERE {COUNTED}
          )",
-        segment = in_segment,
-        range = QueryScope::range_clause(),
-        window = window(scope),
-        passive = passive_sql_list(),
+        sessions = numbered("scoped", window(scope)),
     )
 }
 
-/// The parameters of [`per_session_cte`], in order: filter values, then site,
-/// start and end.
-pub fn per_session_params(scope: &QueryScope) -> Vec<&str> {
-    if scope.cuts_events() {
-        // The filter now follows the range in the text, so it follows it here.
-        let mut out: Vec<&str> = scope.range_params().into_iter().collect();
-        out.extend(scope.filter_params());
-        return out;
+/// The scope's filters: those about where a visit came from, and the others.
+///
+/// A boundary that hides the visit's source leaves only conditions on events.
+fn split(scope: &QueryScope) -> (Vec<&Filter>, Vec<&Filter>) {
+    scope
+        .filters
+        .iter()
+        .partition(|f| f.by_source() && !scope.hides_visit_source())
+}
+
+/// True for an event, or a visit, that meets every one of `filters`.
+fn all_of(filters: &[&Filter]) -> String {
+    if filters.is_empty() {
+        return "TRUE".to_string();
     }
-    let mut out: Vec<&str> = scope.filter_params().collect();
-    out.extend(scope.range_params());
-    out
+    let predicates: Vec<String> = filters.iter().map(|f| f.predicate()).collect();
+    format!("({})", predicates.join(" AND "))
+}
+
+/// The parameters of [`per_session_cte`] and [`visits_cte`], in text order:
+/// filter values, those on events first, then site, start and end.
+///
+/// When the filters cut events they sit in the `WHERE`, after the range.
+pub fn per_session_params(scope: &QueryScope) -> Vec<&str> {
+    let (by_source, by_event) = split(scope);
+    let values = by_event.iter().chain(&by_source).filter_map(|f| f.param());
+    if scope.cuts_events() && by_source.is_empty() {
+        return scope.range_params().into_iter().chain(values).collect();
+    }
+    values.chain(scope.range_params()).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::query::test_support::{filtered_scope, scope};
+    use crate::query::test_support::{TestDb, filtered_scope, scope};
 
     #[test]
     fn test_cte_binds_filter_values_before_the_range() {
@@ -194,19 +267,50 @@ mod tests {
         assert_eq!(sql.matches('?').count(), 3);
     }
 
+    /// Every session of `from` as (visitor, first, last, events).
+    fn sessions_of(from: &str) -> String {
+        format!(
+            "SELECT visitor_id, MIN(timestamp), MAX(timestamp), COUNT(*)
+             FROM {from} GROUP BY visitor_id, session_id"
+        )
+    }
+
     #[test]
-    fn test_filters_are_applied_to_sessions_not_to_the_rows_that_form_them() {
-        // The structural half of the S-02 regression: the filter must live in
-        // the segment expression, never in the row-level WHERE that precedes
-        // `sessionize`, or a visit is cut down to its matching events.
-        let s = filtered_scope("2024-01-01", "2024-02-01", "pages==/pricing");
-        let sql = per_session_cte(&s);
-        let where_at = sql.find("FROM events_all WHERE").expect("scan");
-        let where_clause = &sql[where_at..sql.find("sessionized AS").expect("cte")];
-        assert!(
-            !where_clause.contains("pathname = ?"),
-            "a filter in the scan's WHERE cuts sessions apart: {where_clause}"
+    fn test_sessions_match_the_behavioral_extension() {
+        let db = TestDb::new();
+        if !db.require_behavioral("sessionize") {
+            return;
+        }
+        // Whole seconds over two days, so many events share a timestamp; plus
+        // gaps of exactly the window, and one second over it.
+        db.conn
+            .execute_batch(
+                "SELECT setseed(0.42);
+                 CREATE TABLE e AS
+                 SELECT 'v' || (random() * 200)::INT AS visitor_id,
+                        TIMESTAMP '2024-01-01' + to_seconds((random() * 172800)::INT) AS timestamp
+                 FROM range(50000)
+                 UNION ALL SELECT 'at', TIMESTAMP '2024-01-01' + to_seconds(1800 * i) FROM range(9) r(i)
+                 UNION ALL SELECT 'over', TIMESTAMP '2024-01-01' + to_seconds(1801 * i) FROM range(9) r(i);
+                 INSERT INTO e SELECT * FROM e;",
+            )
+            .unwrap();
+        let ours = sessions_of(&numbered("e", "30 minutes"));
+        let theirs = sessions_of(
+            "(SELECT *, sessionize(timestamp, INTERVAL '30 minutes') OVER (
+                 PARTITION BY visitor_id ORDER BY timestamp) AS session_id FROM e)",
         );
+        for (a, b) in [(&ours, &theirs), (&theirs, &ours)] {
+            let only_in_a: i64 = db
+                .conn
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM ({a} EXCEPT ALL {b})"),
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(only_in_a, 0);
+        }
     }
 
     #[test]

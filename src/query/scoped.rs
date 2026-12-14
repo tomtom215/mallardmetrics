@@ -1,4 +1,4 @@
-//! Reading only the cold-tier files a request can touch (F-06).
+//! Reading only the cold-tier files a request can touch.
 //!
 //! `events_all` re-expands a glob over every site and every day on each query,
 //! and `union_by_name` opens every footer to build its schema. At 100 sites x 90
@@ -83,12 +83,13 @@ impl<'a> ColdReads<'a> {
     }
 
     /// `scope` narrowed to the files its own time range can touch, widened by
-    /// `lookback_days` for a query that deliberately reads before its start.
+    /// `lookback_days` for a query that deliberately reads before its start, and
+    /// by at least a day, because a visit in range can have begun the day before.
     ///
     /// A scope whose bounds do not parse is returned unchanged and keeps
     /// reading `events_all`: slower, never wrong.
     pub fn scope(&self, scope: QueryScope, lookback_days: u32) -> QueryScope {
-        match scope.scan_days(lookback_days) {
+        match scope.scan_days(lookback_days.max(super::VISIT_REACH_DAYS)) {
             Some((from, to)) => {
                 let source = self.source(&scope.site_id, from, to);
                 scope.with_source(source)
@@ -326,9 +327,6 @@ mod tests {
         ];
         for slug in breakdowns::Dimension::SLUGS {
             let dim = breakdowns::Dimension::from_slug(slug).expect("slug");
-            if dim.requires_behavioral() && !behavioral {
-                continue;
-            }
             out.push(ser(slug, breakdowns::query_breakdown(conn, scope, dim, 50)));
         }
         if behavioral {
@@ -617,7 +615,7 @@ mod tests {
         let done = Arc::new(AtomicBool::new(false));
         let compactions = Arc::new(AtomicU32::new(0));
 
-        // A separate reader connection, as production has (L28).
+        // A separate reader connection, as production has.
         let readers = crate::storage::ReaderPool::new(&fx.writer, 2);
         assert_eq!(readers.len(), 2);
 
@@ -654,7 +652,6 @@ mod tests {
                 ColdReads::new(&fx.storage).source("a.com", day("2024-01-10"), day("2024-01-10"));
             let conn = readers.acquire();
             let n: i64 = conn
-                .lock()
                 .query_row(
                     &format!("SELECT COUNT(*) FROM {source} WHERE site_id = 'a.com'"),
                     [],

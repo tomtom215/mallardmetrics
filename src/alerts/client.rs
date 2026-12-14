@@ -325,12 +325,20 @@ where
         let mut headers = [httparse::EMPTY_HEADER; 64];
         let mut response = httparse::Response::new(&mut headers);
         match response.parse(&buf) {
-            Ok(httparse::Status::Complete(_)) => {
-                return response
-                    .code
-                    .ok_or(DeliveryError::BadResponse("no status code"));
-            }
+            Ok(httparse::Status::Complete(head)) => match response.code {
+                // An interim response (100 Continue, 103 Early Hints): the answer follows.
+                Some(100..=199) => {
+                    buf.drain(..head);
+                    continue;
+                }
+                Some(code) => return Ok(code),
+                None => return Err(DeliveryError::BadResponse("no status code")),
+            },
             Ok(httparse::Status::Partial) => {}
+            // Only the status matters, and it has been read by then.
+            Err(httparse::Error::TooManyHeaders) if response.code.is_some_and(|c| c >= 200) => {
+                return Ok(response.code.unwrap_or_default());
+            }
             Err(_) => return Err(DeliveryError::BadResponse("malformed status line")),
         }
         if buf.len() >= MAX_HEAD_BYTES {
@@ -341,7 +349,8 @@ where
             Ok(0) => {
                 return Err(match write {
                     Err(e) => io(&e),
-                    Ok(()) => DeliveryError::BadResponse("closed before a response"),
+                    // What a proxy does while the receiver behind it restarts.
+                    Ok(()) => DeliveryError::Io(std::io::ErrorKind::UnexpectedEof),
                 });
             }
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
@@ -380,6 +389,10 @@ pub fn build_tls_config(
             ));
         }
     }
+    // Deprecated upstream in favour of aws-lc-rs for post-quantum key exchange.
+    // ring needs no C toolchain, and a webhook body is not worth recording today
+    // to decrypt in decades.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()

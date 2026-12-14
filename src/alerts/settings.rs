@@ -368,7 +368,8 @@ impl AlertSettings {
         range(
             "alerts.traffic_baseline_weeks",
             u64::from(self.traffic_baseline_weeks),
-            1,
+            // One week is no baseline; `traffic::judge` would never alert.
+            super::traffic::MIN_BASELINE_WEEKS as u64,
             12,
         )?;
         range(

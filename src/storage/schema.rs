@@ -185,7 +185,7 @@ pub(crate) const NO_FILES_MARKER_FOR_TESTS: &str = NO_FILES_MARKER;
 /// - Called again after a flush into a database whose view was built while the
 ///   cold tier was empty (see [`ensure_query_view`]).
 /// - Called after retention or erasure removes partitions: a view over a glob
-///   that now matches nothing makes every query fail (F-05).
+///   that now matches nothing makes every query fail.
 /// - Falls back to a passthrough over `events` only when the glob matches no
 ///   file at all, which is the normal state of a fresh install.
 ///
@@ -209,7 +209,7 @@ pub(crate) const NO_FILES_MARKER_FOR_TESTS: &str = NO_FILES_MARKER;
 /// characters). In that case a hot-only view is still installed so ingestion
 /// and the hot tier keep working, but the error is returned and
 /// [`cold_tier_status`] reports `Degraded`: analytics would otherwise silently
-/// lose the entire cold tier (F-04). Also returns an error if even the
+/// lose the entire cold tier. Also returns an error if even the
 /// passthrough view cannot be created.
 pub fn setup_query_view(conn: &Connection, parquet_dir: &Path) -> Result<(), duckdb::Error> {
     let columns = EVENT_COLUMNS.join(", ");
@@ -255,7 +255,7 @@ pub fn setup_query_view(conn: &Connection, parquet_dir: &Path) -> Result<(), duc
 }
 
 /// A parenthesised, aliasable replacement for `events_all` that reads only
-/// `files` from the cold tier, plus the whole hot table (F-06).
+/// `files` from the cold tier, plus the whole hot table.
 ///
 /// `events_all` expands a glob over every site and day on every query, and
 /// `union_by_name` opens every footer to build the schema; at 100 sites x 90
@@ -268,7 +268,7 @@ pub fn setup_query_view(conn: &Connection, parquet_dir: &Path) -> Result<(), duc
 /// cohorts) must widen the range, or keep using `events_all`.
 ///
 /// The paths are file names built by this crate from validated components and
-/// are quote-escaped; `COPY`/`read_parquet` arguments cannot be bound (L1).
+/// are quote-escaped; `COPY`/`read_parquet` arguments cannot be bound.
 /// With no files it is the hot table alone, which is correct for a range with
 /// nothing flushed.
 pub fn scoped_events_sql(files: &[std::path::PathBuf]) -> String {
@@ -287,7 +287,7 @@ pub fn scoped_events_sql(files: &[std::path::PathBuf]) -> String {
     )
 }
 
-/// Keep Parquet footers in memory between queries (F-06).
+/// Keep Parquet footers in memory between queries.
 ///
 /// Every query re-reads the footer of every file the view matches, because
 /// `union_by_name` needs each file's schema. With the cache on, a repeat query
@@ -318,8 +318,7 @@ fn view_has_cold_tier(conn: &Connection) -> bool {
 /// The union view re-expands its glob on every query, so once it includes the
 /// cold tier a flush never needs to touch it, and rebuilding is not free:
 /// `CREATE VIEW` binds the `read_parquet` call, which with `union_by_name`
-/// opens every file's footer. Flush used to do that on each run, under the
-/// exclusive tier lock.
+/// opens every file's footer.
 ///
 /// # Errors
 ///

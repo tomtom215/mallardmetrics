@@ -1,0 +1,76 @@
+# Builds what ships and tests it as it will run. Called by ci.yml, and through it
+# by the release workflow, which publishes these artifacts unchanged.
+name: Build
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: linux/${{ matrix.arch }}
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # The layer holding compiled DuckDB changes only with the manifests. Only
+      # main writes the cache: a pull request's copy is invisible to the others.
+      - name: Binary
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: binary
+          outputs: type=local,dest=dist
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: ${{ github.ref == 'refs/heads/main' && format('type=gha,scope={0},mode=max', matrix.arch) || '' }}
+      - name: Smoke test
+        env:
+          MALLARD_REQUIRE_BEHAVIORAL: "1"
+        run: scripts/smoke-test.sh dist/${{ matrix.arch }}/mallard-metrics
+      - name: Image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          build-contexts: binary=dist
+          load: true
+          tags: mallard-metrics:test
+      - run: scripts/docker-smoke.sh mallard-metrics:test
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist/${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 7
+
+  macos:
+    name: macos/${{ matrix.target }}
+    strategy:
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup target add ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo build --locked --release --target ${{ matrix.target }}
+      - name: The binary starts
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: target/${{ matrix.target }}/release/mallard-metrics --version
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/mallard-metrics
+          if-no-files-found: error
+          retention-days: 7

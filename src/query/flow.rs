@@ -44,8 +44,7 @@ impl Direction {
 
 /// Query the pages visitors reach immediately before or after `target_page`.
 ///
-/// Uses `sequence_next_node` from the behavioral extension. The limit is a
-/// parameter rather than the hard-coded 10 of the previous release.
+/// Uses `sequence_next_node` from the behavioral extension.
 ///
 /// # Definition
 ///
@@ -257,7 +256,7 @@ mod tests {
 
     #[test]
     fn test_a_custom_event_is_not_the_next_page() {
-        // Regression (S-04): the scan had no `event_name = 'pageview'`, so a
+        // Regression: the scan had no `event_name = 'pageview'`, so a
         // `signup` event fired on /pricing was the "next page" after /pricing
         // and the real destination was never reported.
         let db = TestDb::new();
@@ -282,7 +281,7 @@ mod tests {
 
     #[test]
     fn test_reloads_are_not_transitions() {
-        // Regression (S-04): a refresh put the page itself in its own "next
+        // Regression: a refresh put the page itself in its own "next
         // pages". Matomo's transitions report likewise separates reloads from
         // navigation; here they are collapsed so only a real move counts.
         let db = TestDb::new();

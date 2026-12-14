@@ -1,4 +1,5 @@
 use crate::api::errors::ApiJson;
+use crate::api::persist::JsonList;
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use axum::Json;
 use axum::extract::State;
@@ -164,6 +165,7 @@ impl LoginAttemptTracker {
     }
 
     /// Record a failed login. Returns the failure count after recording.
+    #[cfg(test)]
     pub fn record_failure(&self, ip: &str) -> u32 {
         if self.max_attempts == 0 {
             return 0;
@@ -326,8 +328,7 @@ pub fn validate_origin(origin: Option<&str>, allowed_sites: &[String]) -> bool {
 ///
 /// Returns an error if the hashing parameters are rejected or the RNG fails.
 pub fn hash_password(password: &str) -> Result<String, argon2::password_hash::Error> {
-    // argon2 0.6 generates the salt internally from the OS RNG; the caller no
-    // longer supplies one.
+    // argon2 generates the salt itself, from the OS RNG.
     let hash: PasswordHash = Argon2::default().hash_password(password.as_bytes())?;
     Ok(hash.to_string())
 }
@@ -411,16 +412,6 @@ pub async fn verify_password_limited(password: String, hash: String) -> Result<b
     })
     .await
     .unwrap_or(false))
-}
-
-/// Verify a password on the blocking thread pool. See [`hash_password_async`].
-///
-/// A saturated server answers `false`; use [`verify_password_limited`] to tell
-/// that apart from a wrong password.
-pub async fn verify_password_async(password: String, hash: String) -> bool {
-    verify_password_limited(password, hash)
-        .await
-        .unwrap_or(false)
 }
 
 /// Verify a password against an Argon2id PHC string.
@@ -603,10 +594,9 @@ static TEMP_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 
 /// Write `contents` to `path` atomically, readable only by the owner.
 ///
-/// Used for both `api_keys.json` and the visitor-ID secret. Both were
-/// previously written with `std::fs::write`, which truncates first (so a crash
-/// mid-write loses the file) and inherits the process umask (so on a typical
-/// system they landed world-readable).
+/// Used for every credential and secret. `std::fs::write` would truncate
+/// first, so a crash mid-write loses the file, and would inherit the umask,
+/// typically leaving it world-readable.
 ///
 /// Each call writes its own temporary file (process ID plus a sequence number).
 /// A name shared between calls let two concurrent writers truncate and
@@ -719,11 +709,8 @@ pub fn restrict_to_owner(path: &std::path::Path) -> bool {
 
 /// The admin password hash, with optional disk persistence.
 ///
-/// The hash used to live in a bare `Mutex<Option<String>>` that nothing ever
-/// wrote to disk. A password set through `POST /api/auth/setup` therefore
-/// survived only until the process stopped: on the next start `setup_required`
-/// was true again and the first request to reach the instance — from anyone —
-/// could claim it. Persisting the hash closes that window.
+/// Persisted because a password that only lived in memory would be gone after
+/// a restart, and the first request to reach the instance could set a new one.
 ///
 /// `MALLARD_ADMIN_PASSWORD` still wins when it is set, because an operator who
 /// supplies the password on every boot expects that value to be authoritative.
@@ -743,6 +730,24 @@ struct StoredAdminPassword {
     updated_at: chrono::NaiveDateTime,
 }
 
+/// The hash in `path`, or `None` when there is no such file.
+fn read_admin_hash(path: &std::path::Path) -> std::io::Result<Option<String>> {
+    let contents = match std::fs::read(path) {
+        Ok(contents) => contents,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let record: StoredAdminPassword = serde_json::from_slice(&contents)?;
+    if PasswordHash::new(&record.password_hash).is_err() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "it does not hold a valid Argon2 hash",
+        ));
+    }
+    tracing::info!(path = %path.display(), "Loaded the admin password hash");
+    Ok(Some(record.password_hash))
+}
+
 impl AdminPasswordStore {
     /// A store that keeps the hash in memory only.
     pub fn in_memory(hash: Option<String>) -> Self {
@@ -758,57 +763,38 @@ impl AdminPasswordStore {
     /// supplied. It takes precedence over the file and is not written back:
     /// the environment already carries it on every start, and writing it would
     /// leave a stale credential behind after the variable was removed.
-    pub fn load_from_disk(path: std::path::PathBuf, env_hash: Option<String>) -> Self {
-        if let Some(hash) = env_hash {
-            return Self {
-                hash: Arc::new(Mutex::new(Some(hash))),
-                persist_path: Some(Arc::new(path)),
-            };
-        }
-
-        remove_stale_temp_files(&path);
-        restrict_to_owner(&path);
-        let stored = match std::fs::read_to_string(&path) {
-            Ok(contents) => match serde_json::from_str::<StoredAdminPassword>(&contents) {
-                Ok(record) if PasswordHash::new(&record.password_hash).is_ok() => {
-                    tracing::info!(path = %path.display(), "Loaded the admin password hash");
-                    Some(record.password_hash)
-                }
-                Ok(_) => {
-                    tracing::error!(
-                        path = %path.display(),
-                        "The stored admin password hash is not a valid Argon2 PHC string; \
-                         refusing to use it. Delete the file to run setup again, or set \
-                         MALLARD_ADMIN_PASSWORD."
-                    );
-                    None
-                }
-                Err(e) => {
-                    tracing::error!(
-                        path = %path.display(),
-                        error = %e,
-                        "Could not parse the stored admin password; the dashboard will \
-                         ask for setup again. Move the file aside or set \
-                         MALLARD_ADMIN_PASSWORD."
-                    );
-                    None
-                }
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => {
-                tracing::error!(
-                    path = %path.display(),
-                    error = %e,
-                    "Could not read the stored admin password"
-                );
-                None
-            }
+    ///
+    /// # Errors
+    ///
+    /// Only a *missing* file means no password has been set. A file that exists
+    /// but cannot be read or understood is an error: treating it as "not
+    /// configured" would open every report and let the next caller of
+    /// `/api/auth/setup` claim the instance.
+    pub fn load_from_disk(
+        path: std::path::PathBuf,
+        env_hash: Option<String>,
+    ) -> std::io::Result<Self> {
+        let stored = if env_hash.is_some() {
+            env_hash
+        } else {
+            remove_stale_temp_files(&path);
+            restrict_to_owner(&path);
+            read_admin_hash(&path).map_err(|e| {
+                std::io::Error::new(
+                    e.kind(),
+                    format!(
+                        "cannot use the stored admin password {}: {e}. Fix the file's owner and \
+                         permissions, restore it from a backup, or set MALLARD_ADMIN_PASSWORD. \
+                         Deleting it lets whoever reaches the server first set a new password",
+                        path.display()
+                    ),
+                )
+            })?
         };
-
-        Self {
+        Ok(Self {
             hash: Arc::new(Mutex::new(stored)),
             persist_path: Some(Arc::new(path)),
-        }
+        })
     }
 
     /// The current hash, if one is configured.
@@ -850,105 +836,25 @@ impl AdminPasswordStore {
     }
 }
 
-/// Thread-safe API key store with optional disk persistence.
-///
-/// When `persist_path` is set, any mutation (`try_add_key`, `try_revoke_key`) is
-/// written to disk as a JSON array of `StoredApiKey` records before it is
-/// reported as done. On startup the caller should use
-/// `ApiKeyStore::load_from_disk` to restore keys written by previous runs.
-#[derive(Clone)]
+/// API keys, mirrored to `api_keys.json`. See [`JsonList`] for durability.
+#[derive(Clone, Default)]
 pub struct ApiKeyStore {
-    keys: Arc<Mutex<Vec<StoredApiKey>>>,
-    persist_path: Option<Arc<std::path::PathBuf>>,
-    /// Held while the key list is snapshotted *and* written, so the last write
-    /// to reach the disk is always the newest state. Snapshotting under one lock
-    /// and writing after releasing it let an older snapshot be renamed into
-    /// place last, which silently undid a revocation.
-    persist_lock: Arc<Mutex<()>>,
-}
-
-impl Default for ApiKeyStore {
-    fn default() -> Self {
-        Self {
-            keys: Arc::new(Mutex::new(Vec::new())),
-            persist_path: None,
-            persist_lock: Arc::new(Mutex::new(())),
-        }
-    }
+    keys: JsonList<StoredApiKey>,
 }
 
 impl ApiKeyStore {
-    /// Create a store that loads existing keys from `path` and persists
-    /// mutations back to the same file.  Missing file is treated as empty.
+    /// The store backed by `path`. A missing file is an empty store.
     ///
-    /// A file that cannot be parsed is moved aside (`api_keys.json.corrupt-<time>`)
-    /// rather than left in place: the store starts empty, and the next mutation
-    /// would otherwise overwrite the only copy of every key.
-    pub fn load_from_disk(path: std::path::PathBuf) -> Self {
-        remove_stale_temp_files(&path);
-        restrict_to_owner(&path);
-        let keys = match std::fs::read_to_string(&path) {
-            Ok(contents) => {
-                serde_json::from_str::<Vec<StoredApiKey>>(&contents).unwrap_or_else(|e| {
-                    let aside = path.with_extension(format!(
-                        "json.corrupt-{}",
-                        chrono::Utc::now().timestamp()
-                    ));
-                    match std::fs::rename(&path, &aside) {
-                        Ok(()) => tracing::error!(
-                            path = %path.display(),
-                            moved_to = %aside.display(),
-                            error = %e,
-                            "Failed to parse api_keys.json; moved it aside and starting with an empty key store"
-                        ),
-                        Err(rename_error) => tracing::error!(
-                            path = %path.display(),
-                            error = %e,
-                            rename_error = %rename_error,
-                            "Failed to parse api_keys.json and could not move it aside; starting with an empty key store"
-                        ),
-                    }
-                    Vec::new()
-                })
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => {
-                tracing::warn!(
-                    path = %path.display(),
-                    error = %e,
-                    "Could not read api_keys.json; starting with empty key store"
-                );
-                Vec::new()
-            }
-        };
-        let count = keys.len();
+    /// # Errors
+    ///
+    /// When the file exists but cannot be read.
+    pub fn load_from_disk(path: std::path::PathBuf) -> std::io::Result<Self> {
+        let keys = JsonList::load(path)?;
+        let count = keys.read(<[StoredApiKey]>::len);
         if count > 0 {
-            tracing::info!(path = %path.display(), count, "Loaded API keys from disk");
+            tracing::info!(count, "Loaded API keys from disk");
         }
-        Self {
-            keys: Arc::new(Mutex::new(keys)),
-            persist_path: Some(Arc::new(path)),
-            persist_lock: Arc::new(Mutex::new(())),
-        }
-    }
-
-    /// Persist the current key set to disk.
-    ///
-    /// Written to a temporary file in the same directory and renamed into
-    /// place, so an interrupted write cannot leave a truncated `api_keys.json`
-    /// that would silently revoke every key on the next restart. The file is
-    /// created with owner-only permissions: it holds the SHA-256 of each key,
-    /// which is exactly what an attacker needs to mount an offline search.
-    ///
-    /// Blocks on file I/O, so async callers must use `spawn_blocking`.
-    fn persist(&self) -> std::io::Result<()> {
-        let Some(path) = &self.persist_path else {
-            return Ok(());
-        };
-        let _serialised = self.persist_lock.lock();
-        let snapshot = self.keys.lock().clone();
-        let json = serde_json::to_vec_pretty(&snapshot).map_err(std::io::Error::other)?;
-        write_private_file(path.as_ref(), &json)
+        Ok(Self { keys })
     }
 
     /// Store a new API key (hashed) and persist it. Returns the key hash.
@@ -965,39 +871,16 @@ impl ApiKeyStore {
         scope: ApiKeyScope,
     ) -> std::io::Result<String> {
         let key_hash = hash_api_key(plaintext_key);
-        let stored = StoredApiKey {
-            key_hash: key_hash.clone(),
-            name: name.to_string(),
-            scope,
-            created_at: chrono::Utc::now().naive_utc(),
-            revoked: false,
-        };
-        self.keys.lock().push(stored);
-        if let Err(e) = self.persist() {
-            self.keys.lock().retain(|k| k.key_hash != key_hash);
-            return Err(e);
-        }
-        Ok(key_hash)
-    }
-
-    /// Store a new API key (hashed). Returns the key hash for identification.
-    ///
-    /// A persistence failure is logged and the key stays in memory only; use
-    /// [`try_add_key`](Self::try_add_key) where the caller can report it.
-    pub fn add_key(&self, name: &str, plaintext_key: &str, scope: ApiKeyScope) -> String {
-        self.try_add_key(name, plaintext_key, scope)
-            .unwrap_or_else(|e| {
-                tracing::warn!(error = %e, "Failed to persist API keys to disk");
-                let key_hash = hash_api_key(plaintext_key);
-                self.keys.lock().push(StoredApiKey {
-                    key_hash: key_hash.clone(),
-                    name: name.to_string(),
-                    scope,
-                    created_at: chrono::Utc::now().naive_utc(),
-                    revoked: false,
-                });
-                key_hash
-            })
+        self.keys.update(|keys| {
+            keys.push(StoredApiKey {
+                key_hash: key_hash.clone(),
+                name: name.to_string(),
+                scope,
+                created_at: chrono::Utc::now().naive_utc(),
+                revoked: false,
+            });
+            Ok(key_hash)
+        })
     }
 
     /// Validate an API key. Returns the scope if valid and not revoked.
@@ -1005,10 +888,13 @@ impl ApiKeyStore {
     /// Uses constant-time comparison of hash digests to prevent timing attacks.
     pub fn validate_key(&self, plaintext_key: &str) -> Option<ApiKeyScope> {
         let key_hash = hash_api_key(plaintext_key);
-        let keys = self.keys.lock();
-        keys.iter()
-            .find(|k| constant_time_eq(k.key_hash.as_bytes(), key_hash.as_bytes()) && !k.revoked)
-            .map(|k| k.scope)
+        self.keys.read(|keys| {
+            keys.iter()
+                .find(|k| {
+                    constant_time_eq(k.key_hash.as_bytes(), key_hash.as_bytes()) && !k.revoked
+                })
+                .map(|k| k.scope)
+        })
     }
 
     /// Revoke an API key by hash and persist the revocation.
@@ -1021,47 +907,19 @@ impl ApiKeyStore {
     /// then left valid: reporting "revoked" for a key that is live again after
     /// a restart is the dangerous direction to fail in.
     pub fn try_revoke_key(&self, key_hash: &str) -> std::io::Result<bool> {
-        let was_live = {
-            let mut keys = self.keys.lock();
-            let Some(key) = keys.iter_mut().find(|k| k.key_hash == key_hash) else {
-                return Ok(false);
-            };
-            let was_live = !key.revoked;
-            key.revoked = true;
-            was_live
-        };
-        if let Err(e) = self.persist() {
-            if was_live
-                && let Some(key) = self.keys.lock().iter_mut().find(|k| k.key_hash == key_hash)
-            {
-                key.revoked = false;
-            }
-            return Err(e);
-        }
-        Ok(true)
-    }
-
-    /// Revoke an API key by hash. A persistence failure is logged; the key is
-    /// revoked in memory regardless. Prefer [`try_revoke_key`](Self::try_revoke_key).
-    pub fn revoke_key(&self, key_hash: &str) -> bool {
-        let found = self
-            .keys
-            .lock()
-            .iter_mut()
-            .find(|k| k.key_hash == key_hash)
-            .is_some_and(|key| {
+        self.keys.update(|keys| {
+            let found = keys.iter_mut().find(|k| k.key_hash == key_hash);
+            let exists = found.is_some();
+            if let Some(key) = found {
                 key.revoked = true;
-                true
-            });
-        if found && let Err(e) = self.persist() {
-            tracing::warn!(error = %e, "Failed to persist API keys to disk");
-        }
-        found
+            }
+            Ok(exists)
+        })
     }
 
     /// List all keys (without plaintext).
     pub fn list_keys(&self) -> Vec<StoredApiKey> {
-        self.keys.lock().clone()
+        self.keys.snapshot()
     }
 
     /// Remove all revoked keys from memory.
@@ -1069,7 +927,8 @@ impl ApiKeyStore {
     /// Safe to call periodically to prevent unbounded growth in long-running
     /// deployments that rotate keys frequently.
     pub fn cleanup_revoked(&self) {
-        self.keys.lock().retain(|k| !k.revoked);
+        self.keys
+            .update_in_memory(|keys| keys.retain(|k| !k.revoked));
     }
 }
 
@@ -1474,7 +1333,7 @@ pub async fn create_api_key(
     }
 
     let plaintext_key = generate_api_key();
-    // The write is an fsync; it must not run on an async worker (L19).
+    // The write is an fsync; it must not run on an async worker.
     let store = state.api_keys.clone();
     let (name, scope, key) = (body.name.clone(), body.scope, plaintext_key.clone());
     let key_hash = match tokio::task::spawn_blocking(move || store.try_add_key(&name, &key, scope))
@@ -1717,14 +1576,9 @@ pub async fn require_auth(
 /// - Session-authenticated requests are CSRF-checked against `dashboard_origin`.
 /// - Before setup there is no admin, so these routes are refused outright.
 ///
-/// Open-access mode used to bypass this check as well as [`require_auth`], which
-/// left `POST /api/keys` and `DELETE /api/gdpr/erase` reachable by anyone who
-/// could connect to an instance whose password had not been set yet. Minting a
-/// key was the worse half: an admin key issued in that window keeps working
-/// after the operator finishes setup, turning a few unconfigured minutes into
-/// permanent access. Read access still follows the open-access rule — that is a
-/// deliberate deployment mode — but there is nothing to authorise here until an
-/// admin exists.
+/// Refused before a password is set, even though reads are open then (a
+/// deliberate deployment mode). A key minted in that window would keep working
+/// after the operator finished setup.
 pub async fn require_admin_auth(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1774,13 +1628,8 @@ fn is_authenticated(state: &AppState, headers: &HeaderMap) -> bool {
 
 /// Client IP for a request, honouring the deployment's proxy configuration.
 ///
-/// `peer` is the socket address the request arrived on. It used to be passed as
-/// `None`, which meant that on any deployment not behind a trusted proxy —
-/// which is the default — every login attempt was keyed by the literal string
-/// `"unknown"`. Brute-force protection was therefore global rather than
-/// per-IP: five failures from anybody locked *everyone* out of the dashboard
-/// for the lockout period, and an attacker gained nothing by rotating source
-/// addresses because they were never distinguished in the first place.
+/// `peer` is the socket address the request arrived on. Lockout is per client,
+/// so without it one client's failures would lock everyone out.
 fn extract_client_ip_from(
     state: &AppState,
     headers: &HeaderMap,
@@ -1820,6 +1669,7 @@ fn build_session_cookie(token: &str, ttl_secs: u64, secure: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::then_unwritable;
 
     // ── Admin password persistence ───────────────────────────────────────
 
@@ -1831,12 +1681,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("admin.json");
 
-        let first = AdminPasswordStore::load_from_disk(path.clone(), None);
+        let first = AdminPasswordStore::load_from_disk(path.clone(), None).unwrap();
         assert!(!first.is_configured(), "a fresh instance has no password");
         let hash = hash_password("correct horse battery staple").unwrap();
         assert!(first.set_if_unset(hash).unwrap());
 
-        let after_restart = AdminPasswordStore::load_from_disk(path, None);
+        let after_restart = AdminPasswordStore::load_from_disk(path, None).unwrap();
         assert!(after_restart.is_configured(), "the password must survive");
         assert!(verify_password(
             "correct horse battery staple",
@@ -1848,7 +1698,7 @@ mod tests {
     fn test_admin_password_file_is_owner_only() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("admin.json");
-        let store = AdminPasswordStore::load_from_disk(path.clone(), None);
+        let store = AdminPasswordStore::load_from_disk(path.clone(), None).unwrap();
         store
             .set_if_unset(hash_password("a-long-enough-password").unwrap())
             .unwrap();
@@ -1881,29 +1731,42 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("admin.json");
         AdminPasswordStore::load_from_disk(path.clone(), None)
+            .unwrap()
             .set_if_unset(hash_password("stored-password-x").unwrap())
             .unwrap();
 
         let env_hash = hash_password("env-password-value").unwrap();
-        let store = AdminPasswordStore::load_from_disk(path, Some(env_hash));
+        let store = AdminPasswordStore::load_from_disk(path, Some(env_hash)).unwrap();
         let live = store.get().unwrap();
         assert!(verify_password("env-password-value", &live));
         assert!(!verify_password("stored-password-x", &live));
     }
 
     #[test]
-    fn test_a_corrupt_stored_hash_is_not_trusted() {
-        // A truncated or hand-edited file must not become an admin credential
-        // that Argon2 then fails open on.
+    fn test_only_a_missing_file_means_no_password() {
+        // Anything else read as "not configured" would let the next caller of
+        // the setup endpoint claim the instance.
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("admin.json");
-        std::fs::write(
-            &path,
+        for contents in [
             r#"{"password_hash":"not-a-phc-string","updated_at":"2024-01-01T00:00:00"}"#,
-        )
-        .unwrap();
-        let store = AdminPasswordStore::load_from_disk(path, None);
-        assert!(!store.is_configured());
+            r#"{"password_hash":"$argon2id$v=19"#,
+            "",
+        ] {
+            let path = dir.path().join("admin.json");
+            std::fs::write(&path, contents).unwrap();
+            assert!(
+                AdminPasswordStore::load_from_disk(path.clone(), None).is_err(),
+                "{contents:?}"
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
+            // The way out for an operator who has lost the file.
+            let env = AdminPasswordStore::load_from_disk(path, Some("hash".into())).unwrap();
+            assert!(env.is_configured());
+        }
+        // Unreadable rather than malformed: a directory in its place.
+        let path = dir.path().join("unreadable.json");
+        std::fs::create_dir(&path).unwrap();
+        assert!(AdminPasswordStore::load_from_disk(path, None).is_err());
     }
 
     #[test]
@@ -2047,7 +1910,9 @@ mod tests {
     fn test_api_key_store_add_and_validate() {
         let store = ApiKeyStore::default();
         let key = generate_api_key();
-        store.add_key("test-key", &key, ApiKeyScope::ReadOnly);
+        store
+            .try_add_key("test-key", &key, ApiKeyScope::ReadOnly)
+            .unwrap();
         assert_eq!(store.validate_key(&key), Some(ApiKeyScope::ReadOnly));
     }
 
@@ -2061,9 +1926,11 @@ mod tests {
     fn test_api_key_store_revoke() {
         let store = ApiKeyStore::default();
         let key = generate_api_key();
-        let key_hash = store.add_key("test-key", &key, ApiKeyScope::Admin);
+        let key_hash = store
+            .try_add_key("test-key", &key, ApiKeyScope::Admin)
+            .unwrap();
         assert!(store.validate_key(&key).is_some());
-        store.revoke_key(&key_hash);
+        store.try_revoke_key(&key_hash).unwrap();
         assert!(store.validate_key(&key).is_none());
     }
 
@@ -2072,8 +1939,12 @@ mod tests {
         let store = ApiKeyStore::default();
         let readonly_key = generate_api_key();
         let admin_key = generate_api_key();
-        store.add_key("read", &readonly_key, ApiKeyScope::ReadOnly);
-        store.add_key("admin", &admin_key, ApiKeyScope::Admin);
+        store
+            .try_add_key("read", &readonly_key, ApiKeyScope::ReadOnly)
+            .unwrap();
+        store
+            .try_add_key("admin", &admin_key, ApiKeyScope::Admin)
+            .unwrap();
         assert_eq!(
             store.validate_key(&readonly_key),
             Some(ApiKeyScope::ReadOnly)
@@ -2085,7 +1956,9 @@ mod tests {
     fn test_api_key_store_list() {
         let store = ApiKeyStore::default();
         let key = generate_api_key();
-        store.add_key("my-key", &key, ApiKeyScope::ReadOnly);
+        store
+            .try_add_key("my-key", &key, ApiKeyScope::ReadOnly)
+            .unwrap();
         let keys = store.list_keys();
         assert_eq!(keys.len(), 1);
         assert_eq!(keys[0].name, "my-key");
@@ -2128,10 +2001,14 @@ mod tests {
         let store = ApiKeyStore::default();
         let key1 = generate_api_key();
         let key2 = generate_api_key();
-        let hash1 = store.add_key("key1", &key1, ApiKeyScope::ReadOnly);
-        store.add_key("key2", &key2, ApiKeyScope::Admin);
+        let hash1 = store
+            .try_add_key("key1", &key1, ApiKeyScope::ReadOnly)
+            .unwrap();
+        store
+            .try_add_key("key2", &key2, ApiKeyScope::Admin)
+            .unwrap();
         // Revoke key1
-        store.revoke_key(&hash1);
+        store.try_revoke_key(&hash1).unwrap();
         assert_eq!(store.list_keys().len(), 2);
         // Cleanup removes revoked key
         store.cleanup_revoked();
@@ -2146,18 +2023,22 @@ mod tests {
         let path = dir.path().join("api_keys.json");
 
         // Write two keys to disk via the persisting store.
-        let store1 = ApiKeyStore::load_from_disk(path.clone());
+        let store1 = ApiKeyStore::load_from_disk(path.clone()).unwrap();
         let key_a = generate_api_key();
         let key_b = generate_api_key();
-        store1.add_key("alpha", &key_a, ApiKeyScope::ReadOnly);
-        store1.add_key("beta", &key_b, ApiKeyScope::Admin);
+        store1
+            .try_add_key("alpha", &key_a, ApiKeyScope::ReadOnly)
+            .unwrap();
+        store1
+            .try_add_key("beta", &key_b, ApiKeyScope::Admin)
+            .unwrap();
         assert!(
             path.exists(),
             "api_keys.json should be created after add_key"
         );
 
         // Load a fresh store from the same file — keys must be present.
-        let store2 = ApiKeyStore::load_from_disk(path.clone());
+        let store2 = ApiKeyStore::load_from_disk(path.clone()).unwrap();
         assert_eq!(
             store2.validate_key(&key_a),
             Some(ApiKeyScope::ReadOnly),
@@ -2171,8 +2052,8 @@ mod tests {
 
         // Revoke one key and reload — revoked key must not validate.
         let hash_a = hash_api_key(&key_a);
-        store2.revoke_key(&hash_a);
-        let store3 = ApiKeyStore::load_from_disk(path);
+        store2.try_revoke_key(&hash_a).unwrap();
+        let store3 = ApiKeyStore::load_from_disk(path).unwrap();
         assert!(
             store3.validate_key(&key_a).is_none(),
             "revoked key must not be valid after reload"
@@ -2278,7 +2159,7 @@ mod tests {
 
     #[test]
     fn test_login_tracker_still_tracks_new_ips_when_full() {
-        // SI-05 regression: with the table full of ordinary one-failure records
+        // with the table full of ordinary one-failure records
         // the tracker refused to track anyone new, and `check()` allows an
         // untracked address, so after 10,000 failures from distinct sources
         // every further source could guess without limit.
@@ -2298,7 +2179,7 @@ mod tests {
 
     #[test]
     fn test_login_lockout_covers_the_whole_ipv6_64() {
-        // SI-04 regression: one /64 is one subscriber. Keyed on the full
+        // one /64 is one subscriber. Keyed on the full
         // address, each guess from a fresh /128 started a new allowance.
         let tracker = LoginAttemptTracker::new(3, 300);
         tracker.record_failure("2001:db8:1:2::1");
@@ -2327,7 +2208,7 @@ mod tests {
 
     #[test]
     fn test_begin_attempt_is_atomic_under_contention() {
-        // SI-06: with check-then-record, N threads all passed `check` before any
+        // with check-then-record, N threads all passed `check` before any
         // of them recorded. One lock acquisition must decide each.
         let tracker = LoginAttemptTracker::new(5, 300);
         let admitted = std::sync::atomic::AtomicU32::new(0);
@@ -2402,7 +2283,7 @@ mod tests {
 
     #[test]
     fn test_enormous_lockout_does_not_panic() {
-        // SI-20: `Instant::now() + Duration::from_secs(u64::MAX)` panics, and
+        // `Instant::now() + Duration::from_secs(u64::MAX)` panics, and
         // `record_failure` runs this on the fifth failed login from the network.
         let tracker = LoginAttemptTracker::new(1, u64::MAX);
         tracker.record_failure("192.0.2.77");
@@ -2419,7 +2300,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_argon2_slots_are_bounded() {
-        // SI-06: with no cap, 512 concurrent logins held ~10 GiB of Argon2
+        // with no cap, 512 concurrent logins held ~10 GiB of Argon2
         // memory. A caller that cannot get a slot in time is turned away.
         let permits = Arc::new(tokio::sync::Semaphore::new(2));
         let a = acquire_within(&permits, Duration::from_millis(50))
@@ -2458,7 +2339,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_a_login_abandoned_mid_flight_still_costs_an_attempt() {
-        // SI-06 path C: the guess is counted when it is admitted, so hanging up
+        // the guess is counted when it is admitted, so hanging up
         // before the answer arrives cannot make it free. Every Argon2 slot is
         // held so the request is certainly still in flight when it is dropped.
         let state = crate::test_support::state_builder()
@@ -2519,7 +2400,7 @@ mod tests {
         );
     }
 
-    // API key persistence (SI-16)
+    // API key persistence
 
     #[test]
     fn test_concurrent_key_changes_all_reach_the_disk_intact() {
@@ -2528,7 +2409,7 @@ mod tests {
         // rename an older snapshot last or interleave into a garbled file.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("api_keys.json");
-        let store = ApiKeyStore::load_from_disk(path.clone());
+        let store = ApiKeyStore::load_from_disk(path.clone()).unwrap();
         std::thread::scope(|scope| {
             for i in 0..16 {
                 let store = &store;
@@ -2558,7 +2439,7 @@ mod tests {
     fn test_a_revocation_is_not_undone_by_a_racing_write() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("api_keys.json");
-        let store = ApiKeyStore::load_from_disk(path.clone());
+        let store = ApiKeyStore::load_from_disk(path.clone()).unwrap();
         let hash = store
             .try_add_key("victim", "mm_victim", ApiKeyScope::Admin)
             .unwrap();
@@ -2577,7 +2458,7 @@ mod tests {
                 });
             }
         });
-        let reloaded = ApiKeyStore::load_from_disk(path);
+        let reloaded = ApiKeyStore::load_from_disk(path).unwrap();
         assert_eq!(
             reloaded.validate_key("mm_victim"),
             None,
@@ -2588,12 +2469,8 @@ mod tests {
 
     #[test]
     fn test_a_failed_write_is_reported_and_rolled_back() {
-        // The parent of the key file is a regular file, so every write fails
-        // whatever user the tests run as.
-        let dir = tempfile::tempdir().unwrap();
-        let blocker = dir.path().join("not-a-directory");
-        std::fs::write(&blocker, b"x").unwrap();
-        let store = ApiKeyStore::load_from_disk(blocker.join("api_keys.json"));
+        let (_guard, store) =
+            then_unwritable(|dir| ApiKeyStore::load_from_disk(dir.join("api_keys.json")).unwrap());
 
         assert!(
             store
@@ -2608,37 +2485,14 @@ mod tests {
         assert!(store.list_keys().is_empty());
 
         // Revocation fails the other way round: the key must stay as it was.
-        let memory_only = ApiKeyStore::default();
-        let hash = memory_only
-            .try_add_key("live", "mm_live", ApiKeyScope::Admin)
-            .unwrap();
-        assert!(!memory_only.try_revoke_key("no-such-hash").unwrap());
-        assert!(memory_only.try_revoke_key(&hash).unwrap());
-        assert_eq!(memory_only.validate_key("mm_live"), None);
-    }
-
-    #[test]
-    fn test_a_failed_revocation_leaves_the_key_valid_and_says_so() {
-        let dir = tempfile::tempdir().unwrap();
-        let blocker = dir.path().join("not-a-directory");
-        std::fs::write(&blocker, b"x").unwrap();
-        let store = ApiKeyStore {
-            keys: Arc::new(Mutex::new(vec![StoredApiKey {
-                key_hash: hash_api_key("mm_k"),
-                name: "k".to_string(),
-                scope: ApiKeyScope::Admin,
-                created_at: chrono::Utc::now().naive_utc(),
-                revoked: false,
-            }])),
-            persist_path: Some(Arc::new(blocker.join("api_keys.json"))),
-            persist_lock: Arc::new(Mutex::new(())),
-        };
-        assert!(store.try_revoke_key(&hash_api_key("mm_k")).is_err());
-        assert_eq!(
-            store.validate_key("mm_k"),
-            Some(ApiKeyScope::Admin),
-            "a revocation that did not persist must not be reported as done"
-        );
+        let (_guard, (store, hash)) = then_unwritable(|dir| {
+            let store = ApiKeyStore::load_from_disk(dir.join("api_keys.json")).unwrap();
+            let hash = store.try_add_key("k", "mm_k", ApiKeyScope::Admin).unwrap();
+            assert!(!store.try_revoke_key("no-such-hash").unwrap());
+            (store, hash)
+        });
+        assert!(store.try_revoke_key(&hash).is_err());
+        assert_eq!(store.validate_key("mm_k"), Some(ApiKeyScope::Admin));
     }
 
     #[test]
@@ -2647,7 +2501,7 @@ mod tests {
         let path = dir.path().join("api_keys.json");
         std::fs::write(&path, b"{ this is not json").unwrap();
 
-        let store = ApiKeyStore::load_from_disk(path.clone());
+        let store = ApiKeyStore::load_from_disk(path.clone()).unwrap();
         assert!(store.list_keys().is_empty());
         store
             .try_add_key("fresh", "mm_fresh", ApiKeyScope::ReadOnly)
@@ -2666,6 +2520,7 @@ mod tests {
         );
         assert!(
             ApiKeyStore::load_from_disk(path)
+                .unwrap()
                 .validate_key("mm_fresh")
                 .is_some()
         );
@@ -2701,7 +2556,7 @@ mod tests {
         std::fs::write(&path, b"[]").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
 
-        let _ = ApiKeyStore::load_from_disk(path.clone());
+        let _ = ApiKeyStore::load_from_disk(path.clone()).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(
             mode, 0o600,

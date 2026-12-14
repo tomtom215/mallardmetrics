@@ -95,6 +95,10 @@ pub struct Notification {
     /// de-duplicate.
     pub delivery_id: String,
     pub created: DateTime<Utc>,
+    /// The alert this is about; `None` for reports and tests.
+    pub alert_id: Option<String>,
+    /// A reminder of an alert already announced, rather than news.
+    pub repeats: bool,
     pub text: String,
     /// The structured part: `("alert", {...})` or `("report", {...})`.
     pub data: Option<(&'static str, Value)>,
@@ -128,6 +132,8 @@ impl Notification {
             kind,
             delivery_id: uuid::Uuid::new_v4().to_string(),
             created: now,
+            alert_id: Some(alert.id.clone()),
+            repeats: notifications > 1 && matches!(status, AlertStatus::Firing),
             text: format!("[{tag}] {}", alert.summary),
             data: Some(("alert", data)),
         }
@@ -139,6 +145,8 @@ impl Notification {
             kind: Kind::Report,
             delivery_id: uuid::Uuid::new_v4().to_string(),
             created: now,
+            alert_id: None,
+            repeats: false,
             text,
             data: Some(("report", report)),
         }
@@ -150,6 +158,8 @@ impl Notification {
             kind: Kind::Test,
             delivery_id: uuid::Uuid::new_v4().to_string(),
             created: now,
+            alert_id: None,
+            repeats: false,
             text: "Mallard Metrics webhook test: if you can read this, delivery works.".to_string(),
             data: None,
         }

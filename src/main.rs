@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// How often the housekeeping task sweeps expired sessions, cache entries and
 /// rate-limit buckets.
-const HOUSEKEEPING_INTERVAL: std::time::Duration = std::time::Duration::from_mins(15);
+const HOUSEKEEPING_INTERVAL: std::time::Duration = std::time::Duration::from_mins(1);
 /// How often data-retention cleanup runs.
 const RETENTION_INTERVAL: std::time::Duration = std::time::Duration::from_hours(24);
 
@@ -38,9 +38,11 @@ async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     match args.first().map(String::as_str) {
-        Some("--healthcheck") => std::process::exit(run_healthcheck().await),
-        Some("--install-extension") => std::process::exit(run_install_extension()),
-        Some("--test-webhook") => std::process::exit(run_test_webhook().await),
+        Some("--healthcheck") => std::process::exit(run_healthcheck(config_arg(&args)).await),
+        Some("--install-extension") => {
+            std::process::exit(run_install_extension(config_arg(&args)));
+        }
+        Some("--test-webhook") => std::process::exit(run_test_webhook(config_arg(&args)).await),
         Some("import") => std::process::exit(mallard_metrics::import::cli::run(&args[1..])),
         Some("--version" | "-V") => {
             println!("mallard-metrics {}", env!("CARGO_PKG_VERSION"));
@@ -57,15 +59,20 @@ async fn main() {
     run(config_path.as_deref()).await;
 }
 
+/// The configuration file after a `--command`, the same one the server is given.
+fn config_arg(args: &[String]) -> Option<&std::path::Path> {
+    args.get(1).map(std::path::Path::new)
+}
+
 fn print_help() {
     println!(
         "mallard-metrics {version}\n\
          Self-hosted, privacy-focused web analytics.\n\n\
          USAGE:\n    \
              mallard-metrics [CONFIG_FILE]\n    \
-             mallard-metrics --healthcheck\n    \
-             mallard-metrics --install-extension\n    \
-             mallard-metrics --test-webhook\n    \
+             mallard-metrics --healthcheck [CONFIG_FILE]\n    \
+             mallard-metrics --install-extension [CONFIG_FILE]\n    \
+             mallard-metrics --test-webhook [CONFIG_FILE]\n    \
              mallard-metrics import <FORMAT> --site-id <ID> --file <PATH>\n\n\
          OPTIONS:\n    \
              CONFIG_FILE           Path to a TOML configuration file (optional)\n    \
@@ -88,13 +95,14 @@ fn print_help() {
 
 /// Download and load the `behavioral` extension, then exit.
 ///
-/// The extension is fetched over HTTPS the first time a database needs it, and
+/// The extension is fetched the first time a database needs it (over plain HTTP;
+/// DuckDB verifies its signature), and
 /// stored under the configured extension directory — which is on the data
 /// volume, so it persists. That matters for any deployment whose runtime
 /// network has no outbound route: the bundled production compose file puts
 /// Mallard on an `internal: true` network specifically so a compromised
 /// container cannot reach the internet, and the extension can therefore never
-/// install itself there. Funnels, retention, sessions, sequences and flow would
+/// install itself there. Funnels, retention, sequences and flow would
 /// answer 503 forever, on a deployment that is otherwise entirely healthy.
 ///
 /// Running this once with a route, against the same data directory, seeds the
@@ -103,8 +111,8 @@ fn print_help() {
 /// `.info` metadata DuckDB uses to decide the file is loadable.
 ///
 /// Returns a process exit code: 0 when the extension is available afterwards.
-fn run_install_extension() -> i32 {
-    let loaded = match Config::load(None) {
+fn run_install_extension(config_path: Option<&std::path::Path>) -> i32 {
+    let loaded = match Config::load(config_path) {
         Ok(loaded) => loaded,
         Err(e) => {
             eprintln!("Configuration error: {e}");
@@ -165,11 +173,10 @@ fn run_install_extension() -> i32 {
 
 /// Send one test notification to the configured webhook and exit.
 ///
-/// Reads the environment only, like `--healthcheck`, and applies the same
-/// validation and the same address checks as the running server, so a URL that
+/// Applies the same validation and the same address checks as the running server, so a URL that
 /// would be refused at startup is refused here with the same message.
-async fn run_test_webhook() -> i32 {
-    let loaded = match Config::load(None) {
+async fn run_test_webhook(config_path: Option<&std::path::Path>) -> i32 {
+    let loaded = match Config::load(config_path) {
         Ok(loaded) => loaded,
         Err(e) => {
             eprintln!("Configuration error: {e}");
@@ -194,12 +201,15 @@ async fn run_test_webhook() -> i32 {
 
 /// Probe a running instance's readiness endpoint.
 ///
-/// The release image is built `FROM scratch`, so it contains no shell, curl or
-/// wget — a container healthcheck has to be the binary itself.
-async fn run_healthcheck() -> i32 {
-    let Ok(LoadedOrDefault(config)) = load_config_quietly() else {
-        eprintln!("healthcheck: configuration is invalid");
-        return EXIT_FAILURE;
+/// The release image contains no shell, curl or wget, so a container healthcheck
+/// has to be the binary itself.
+async fn run_healthcheck(config_path: Option<&std::path::Path>) -> i32 {
+    let config = match Config::load(config_path) {
+        Ok(loaded) => loaded.config,
+        Err(e) => {
+            eprintln!("healthcheck: {e}");
+            return EXIT_FAILURE;
+        }
     };
 
     // Probe the loopback address rather than the configured bind address, which
@@ -218,15 +228,6 @@ async fn run_healthcheck() -> i32 {
             EXIT_FAILURE
         }
     }
-}
-
-/// A configuration loaded without emitting warnings.
-struct LoadedOrDefault(Config);
-
-fn load_config_quietly() -> Result<LoadedOrDefault, String> {
-    let path = std::env::args().nth(1).filter(|a| !a.starts_with("--"));
-    let loaded = Config::load(path.as_deref().map(std::path::Path::new))?;
-    Ok(LoadedOrDefault(loaded.config))
 }
 
 /// Issue a minimal HTTP GET and require a 200 response.
@@ -356,7 +357,7 @@ async fn run(config_path: Option<&std::path::Path>) {
     // already emptied. So the future below only waits for the signal; the flush
     // runs once `serve` returns.
     //
-    // `server::serve` is `axum::serve` plus a header-read timeout (SI-14): the
+    // `server::serve` is `axum::serve` plus a header-read timeout: the
     // peer address still reaches handlers as ConnectInfo, which the client-IP
     // fallback uses when no proxy headers are trusted, and shutdown still stops
     // accepting and then drains.
@@ -407,9 +408,8 @@ async fn run(config_path: Option<&std::path::Path>) {
 
 /// Initialise the tracing subscriber.
 ///
-/// `log_format` comes from configuration, so a TOML `log_format = "json"` now
-/// takes effect. The field existed and was documented, but nothing ever read
-/// it: the subscriber was built from the environment variable alone.
+/// `log_format` comes from configuration, which may be the file or the
+/// environment.
 fn init_tracing(log_format: &str) {
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| "mallard_metrics=info,tower_http=info".into());
@@ -456,7 +456,7 @@ fn open_database(config: &Config, storage: &ParquetStorage) -> Result<Database, 
         Err(e) => {
             tracing::warn!(
                 error = %e,
-                "Behavioral extension unavailable; funnels, retention, sessions, \
+                "Behavioral extension unavailable; funnels, retention, \
                  sequences and flow analysis will report 503 until it loads \
                  (it is retried every {} s)",
                 query::extension::RETRY_INTERVAL.as_secs()
@@ -489,13 +489,9 @@ fn open_database(config: &Config, storage: &ParquetStorage) -> Result<Database, 
 
     let writer = Arc::new(Mutex::new(conn));
     let readers = ReaderPool::new(&writer, config.read_connections);
-    // The view the writer just created is already in the shared catalog, and
-    // `LOAD` on the writer arms readers cloned from it too (pinned by
-    // `query::extension::tests::loading_on_the_writer_arms_cloned_readers`).
-    // A query is handed whichever reader is next, so "loaded" is still asked of
-    // every connection rather than of the writer alone, and a failure is
-    // reported: it used to be dropped (`let _ =`), and the first one ended the
-    // loop.
+    // The view the writer just created is already in the shared catalog. A
+    // query is handed whichever reader is free, so "loaded" is asked of every
+    // connection.
     let behavioral_loaded = if writer_loaded && readers.len() > 1 {
         let report = query::extension::load_everywhere(&writer, &readers);
         if !report.complete() {
@@ -524,11 +520,8 @@ fn open_database(config: &Config, storage: &ParquetStorage) -> Result<Database, 
 /// These are database-wide rather than per-connection, so the writer is the
 /// only place they need to be set; the reader pool clones from it.
 ///
-/// `extension_directory` is the one that matters most. DuckDB defaults to
-/// `$HOME/.duckdb/extensions`, and the shipped `FROM scratch` image sets no
-/// `HOME` and is documented to run with a read-only root filesystem — so
-/// `INSTALL behavioral FROM community` had nowhere to write and every
-/// behavioral endpoint answered 503 on an otherwise healthy deployment.
+/// `extension_directory` points at the data volume because a container may have
+/// no `HOME` and a read-only root, leaving DuckDB's default nowhere to write.
 fn apply_duckdb_settings(conn: &Connection, config: &Config) -> Result<(), String> {
     let extension_dir = config.extension_dir();
     std::fs::create_dir_all(&extension_dir).map_err(|e| {
@@ -538,16 +531,9 @@ fn apply_duckdb_settings(conn: &Connection, config: &Config) -> Result<(), Strin
         )
     })?;
 
-    // `home_directory` has to be set as well, and this is not belt-and-braces.
-    // DuckDB resolves the home directory while installing an extension even
-    // when `extension_directory` points somewhere else, and with no `HOME` in
-    // the environment that resolution fails outright:
-    //
-    //     IO Error: Can't find the home directory at ''
-    //
-    // which is exactly what a `FROM scratch` image produces. Pointing both at
-    // the data volume is what actually makes the install work there; setting
-    // only the extension directory does not.
+    // Needed as well: while installing an extension DuckDB resolves the home
+    // directory even when `extension_directory` points elsewhere, and fails if
+    // there is none.
     let escaped_home = config.data_dir.to_string_lossy().replace('\'', "''");
     conn.execute_batch(&format!("SET home_directory = '{escaped_home}'"))
         .map_err(|e| format!("could not set home_directory: {e}"))?;
@@ -599,11 +585,11 @@ fn build_state(config: &Config) -> Result<Arc<AppState>, String> {
         tracing::info!("Metrics endpoint protected by MALLARD_METRICS_TOKEN");
     }
 
-    // 0 means "no limit"; the semaphore expresses that as the maximum count.
-    let max_concurrent = if config.max_concurrent_queries == 0 {
-        usize::MAX
-    } else {
-        config.max_concurrent_queries
+    // One slot per connection at most: a query admitted beyond that would only
+    // hold a thread while it waited for one. 0 means no lower limit.
+    let max_concurrent = match config.max_concurrent_queries {
+        0 => db.readers.len(),
+        n => n.min(db.readers.len()),
     };
     let query_limits = config.query_limits();
 
@@ -619,18 +605,25 @@ fn build_state(config: &Config) -> Result<Arc<AppState>, String> {
         buffer,
         readers: db.readers,
         tier_lock,
-        secret: load_or_create_secret(config),
+        salts: mallard_metrics::ingest::visitor_id::Salts::load(
+            load_or_create_secret(config),
+            config.visitor_salt_rotation_days,
+            &config.data_dir,
+        ),
         allowed_sites: config.site_ids.clone(),
         geoip: GeoIpReader::open(config.geoip_db_path.as_deref()),
         datacenter: open_datacenter_filter(config)?,
         filter_bots: config.filter_bots,
         sessions: SessionStore::with_capacity(config.session_ttl_secs, config.max_sessions),
-        api_keys: ApiKeyStore::load_from_disk(config.data_dir.join("api_keys.json")),
-        share: mallard_metrics::api::share::ShareState::load(&config.data_dir),
+        api_keys: ApiKeyStore::load_from_disk(config.data_dir.join("api_keys.json"))
+            .map_err(|e| e.to_string())?,
+        share: mallard_metrics::api::share::ShareState::load(&config.data_dir)
+            .map_err(|e| e.to_string())?,
         admin_password: AdminPasswordStore::load_from_disk(
             config.data_dir.join("admin.json"),
             load_admin_password(),
-        ),
+        )
+        .map_err(|e| e.to_string())?,
         dashboard_origin: config.dashboard_origin.clone(),
         query_cache: QueryCache::new(config.cache_ttl_secs, config.cache_max_entries),
         rate_limiter: RateLimiter::new(config.rate_limit_per_site, config.max_tracked_keys),
@@ -640,6 +633,7 @@ fn build_state(config: &Config) -> Result<Arc<AppState>, String> {
             config.login_lockout_secs,
             config.max_tracked_keys,
         ),
+        health: server::HealthCheck::default(),
         http_metrics: Arc::default(),
         events_ingested_total: Arc::new(AtomicU64::new(0)),
         flush_failures_total: Arc::new(AtomicU64::new(0)),
@@ -724,13 +718,11 @@ const MIN_SECRET_CHARS: usize = 16;
 
 /// Resolve the visitor-ID secret, generating and persisting one if needed.
 ///
-/// Priority: `MALLARD_SECRET`, then `data_dir/.secret`, then a fresh value.
-/// Persisting it prevents the old behaviour where every restart silently
-/// generated a new secret and permanently broke visitor deduplication.
+/// Priority: `MALLARD_SECRET`, then `data_dir/.secret`, then a fresh value,
+/// persisted so that a restart does not turn every visitor into a new one.
 ///
-/// The file is written with owner-only permissions: anyone who can read it can
-/// re-derive every visitor ID from an IP and User-Agent, which would undo the
-/// pseudonymisation the whole design rests on.
+/// The file is written with owner-only permissions: with it and the current
+/// period's salt, visitor IDs can be computed from an address and a User-Agent.
 fn load_or_create_secret(config: &Config) -> String {
     if let Ok(secret) = std::env::var("MALLARD_SECRET") {
         let secret = secret.trim().to_string();
@@ -790,6 +782,7 @@ fn load_or_create_secret(config: &Config) -> String {
 
 /// Spawn the periodic flush, retention and housekeeping tasks.
 fn spawn_background_tasks(config: &Config, state: &Arc<AppState>) {
+    spawn_commit_task(config.commit_interval_ms, state);
     spawn_flush_task(config.flush_interval_secs, state);
     if config.retention_days > 0 {
         spawn_retention_task(config.retention_days, state);
@@ -806,7 +799,34 @@ fn spawn_background_tasks(config: &Config, state: &Arc<AppState>) {
     }
 }
 
-/// Flush buffered events to Parquet on a timer.
+/// Commit buffered events to the database on a timer, or sooner when enough
+/// have arrived.
+fn spawn_commit_task(interval_ms: u64, state: &Arc<AppState>) {
+    let state = Arc::clone(state);
+    let interval = std::time::Duration::from_millis(interval_ms);
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = tokio::time::sleep(interval) => {}
+                () = state.buffer.commit_due() => {}
+            }
+            if state.buffer.is_empty() {
+                continue;
+            }
+            let task_state = Arc::clone(&state);
+            match tokio::task::spawn_blocking(move || task_state.buffer.commit()).await {
+                Ok(Ok(_)) => continue,
+                Ok(Err(e)) => tracing::error!(error = %e, "Could not commit events; will retry"),
+                Err(e) => tracing::error!(error = %e, "The commit task panicked"),
+            }
+            // A full buffer keeps the commit due, so a failing disk would
+            // otherwise be retried without a pause.
+            tokio::time::sleep(interval.max(std::time::Duration::from_secs(1))).await;
+        }
+    });
+}
+
+/// Move committed events to Parquet on a timer.
 ///
 /// The flush blocks: it takes a `parking_lot` mutex and writes files. Awaiting
 /// the interval is cheap, but the work itself goes to `spawn_blocking` so it

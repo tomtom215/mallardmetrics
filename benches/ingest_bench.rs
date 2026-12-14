@@ -222,13 +222,10 @@ fn bench_user_agent(c: &mut Criterion) {
 
 /// Visitor-ID derivation, which also runs on every ingested event.
 fn bench_visitor_id(c: &mut Criterion) {
-    use mallard_metrics::ingest::visitor_id::{generate_visitor_id, rotating_salt};
+    use mallard_metrics::ingest::visitor_id::{Salts, generate_visitor_id};
 
-    let salt = rotating_salt(
-        "bench-secret",
-        chrono::NaiveDate::from_ymd_opt(2024, 1, 15).unwrap(),
-        1,
-    );
+    let salt = Salts::in_memory("bench-secret".into(), 1)
+        .for_date(chrono::NaiveDate::from_ymd_opt(2024, 1, 15).expect("valid date"));
 
     c.bench_function("generate_visitor_id", |b| {
         b.iter(|| {
@@ -243,7 +240,7 @@ fn bench_visitor_id(c: &mut Criterion) {
 }
 
 /// Number of sites and days in the synthetic cold tier. The headline case in
-/// the audit (F-06) is 100 sites x 90 days = 9,000 one-file partitions, which
+/// the audit is 100 sites x 90 days = 9,000 one-file partitions, which
 /// is what compaction leaves behind. Overridable so a laptop can try a smaller
 /// shape: `MALLARD_BENCH_SITES=20 MALLARD_BENCH_DAYS=30`.
 ///
@@ -312,13 +309,13 @@ fn write_scale_dataset(root: &std::path::Path, with_site_id: bool) {
     }
 }
 
-/// Per-request cost of the cold tier as it grows (audit F-06).
+/// Per-request cost of the cold tier as it grows .
 ///
 /// Every dashboard request is `WHERE site_id = ? AND timestamp BETWEEN ..` over
 /// `events_all`. This builds the same logical dataset in the legacy file layout
 /// and in the layout without a `site_id` column, and times that query through
 /// each view definition, so the claim about what pruning buys is a measurement.
-/// Setup is outside `b.iter()` (L21).
+/// Setup is outside `b.iter()`.
 fn bench_query_scale(c: &mut Criterion) {
     // A site in the middle of the dataset and a week from the middle of its
     // history (2026-08-15..22 at the default 90 days).
@@ -449,13 +446,13 @@ fn bench_query_scale(c: &mut Criterion) {
 }
 
 /// The reports a dashboard load runs, through `events_all` and through the
-/// scoped read the API now uses (task: scoped queries, audit F-06).
+/// scoped read the API now uses .
 ///
 /// Same dataset as `query_scale` (current file layout, one week of one site in
 /// the middle of it). Each pair answers the same question and the benchmark
 /// asserts the answers match before timing them, so a speed-up cannot come from
 /// reading less than the report needs. The scoped variants include the per-request
-/// file listing, as the handler pays it. Setup is outside `b.iter()` (L21).
+/// file listing, as the handler pays it. Setup is outside `b.iter()`.
 fn bench_report_scale(c: &mut Criterion) {
     type Report = fn(&Connection, &QueryScope) -> usize;
     let (sites, days) = scale_shape();
@@ -526,12 +523,12 @@ fn bench_report_scale(c: &mut Criterion) {
     group.finish();
 }
 
-/// Cost of inserting into a full query cache (audit S-10).
+/// Cost of inserting into a full query cache.
 ///
 /// At capacity every insert evicts the least recently used entry by scanning
 /// them all under the cache mutex. This measures that at the default size, to
 /// decide whether replacing the cache is worth anything. Setup is outside
-/// `b.iter()` (L21); each iteration inserts a key the cache has not seen, so it
+/// `b.iter()`; each iteration inserts a key the cache has not seen, so it
 /// always has to evict.
 fn bench_cache_insert_full(c: &mut Criterion) {
     use mallard_metrics::query::cache::{QueryCache, cache_key};

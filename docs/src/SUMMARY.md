@@ -31,9 +31,8 @@
 
 # Operations
 
-- [Deployment Overview](deployment.md)
-  - [VPS Deployment Guide](deploy-vps.md)
-  - [Fly.io Deployment](deploy-flyio.md)
+- [Deployment](deployment.md)
+  - [VPS Guide](deploy-vps.md)
 - [Monitoring](monitoring.md)
 - [Webhook Alerts and Reports](alerts-and-reports.md)
 - [Data Management](data-management.md)

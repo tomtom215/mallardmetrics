@@ -40,8 +40,8 @@
 use super::{Parsed, Policy};
 use crate::ingest::buffer::Event;
 use crate::ingest::handler::{
-    extract_referrer_source, normalize_currency, parse_utm_params, round_to_hour,
-    sanitize_pathname, sanitize_string, strip_url_query_and_fragment,
+    normalize_currency, parse_utm_params, round_to_hour, sanitize_pathname, sanitize_string,
+    strip_url_query_and_fragment,
 };
 use chrono::DateTime;
 use hmac::{Hmac, KeyInit, Mac};
@@ -252,11 +252,17 @@ struct Ctx<'a> {
     key: &'a [u8],
 }
 
+/// Text from the file, fit for the report: one short line with no escape codes.
+fn printable(text: &str) -> String {
+    sanitize_string(text, 64)
+}
+
 /// Turn one export line into an event, a deliberate skip, or an error message.
 ///
 /// # Errors
 ///
 /// A message naming what is wrong with the row; the caller adds the line number.
+#[allow(clippy::too_many_lines)]
 pub fn parse_line(
     line: &str,
     site_id: &str,
@@ -288,15 +294,22 @@ pub fn parse_line(
     if let Some(platform) = row.get("platform").and_then(text)
         && !platform.eq_ignore_ascii_case("web")
     {
-        return Ok(Parsed::Skip(format!("platform {platform} is not WEB")));
+        return Ok(Parsed::Skip(format!(
+            "platform {} is not WEB",
+            printable(platform)
+        )));
     }
     if !include_all_events && BOOKKEEPING_EVENTS.contains(&raw_name) {
         return Ok(Parsed::Skip(format!(
-            "{raw_name} is GA4 bookkeeping (use --all-events to keep it)"
+            "{} is GA4 bookkeeping (use --all-events to keep it)",
+            printable(raw_name)
         )));
     }
     let Some(location) = param_text(params, "page_location") else {
-        return Ok(Parsed::Skip(format!("{raw_name} has no page_location")));
+        return Ok(Parsed::Skip(format!(
+            "{} has no page_location",
+            printable(raw_name)
+        )));
     };
 
     let utm = parse_utm_params(location);
@@ -333,7 +346,7 @@ pub fn parse_line(
             };
             sanitize_string(r, MAX_REFERRER_LEN)
         }),
-        referrer_source: referrer_raw.and_then(extract_referrer_source),
+        referrer_source: referrer_raw.and_then(|r| crate::ingest::referrer::source(r, site_id)),
         utm_source: utm.source,
         utm_medium: utm.medium,
         utm_campaign: utm.campaign,

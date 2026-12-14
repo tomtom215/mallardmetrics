@@ -6,11 +6,11 @@ all-features = true
 [advisories]
 unmaintained = "workspace"
 yanked = "warn"
-# Do not add an `ignore` entry to get a build green. Fix the dependency (the
-# RustSec advisories open at the time of writing are all in rustls, rustls-webpki
-# and webpki-roots, reached through DuckDB's build script, and `cargo update -p`
-# resolves them) or, if there is genuinely no fix, ignore the single advisory
-# ID with a comment saying why it cannot affect us and when to revisit.
+# An entry here needs a reason it cannot affect us and a condition for removing
+# it. Anything with a fixed version is updated instead.
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, with no known vulnerability. arrow, and so duckdb, depends on it, so replacing our own use would not remove it. Revisit when arrow drops it." },
+]
 
 [licenses]
 allow = [

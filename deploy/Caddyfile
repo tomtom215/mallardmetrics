@@ -83,16 +83,9 @@
 		# deployment's decision to make. Add them yourself if you own the zone.
 		Strict-Transport-Security "max-age=31536000"
 
-		# These are also set by Mallard; enforcing here at the proxy layer
-		# provides defence-in-depth if the backend ever changes.
-		X-Content-Type-Options nosniff
-		X-Frame-Options DENY
-		Referrer-Policy strict-origin-when-cross-origin
-		Permissions-Policy "geolocation=(), microphone=(), camera=(), interest-cohort=()"
-
-		# Only allow scripts/styles/images from self (and inline — needed by Preact HTM)
-		# Adjust if you embed Mallard in an iframe from another domain.
-		Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none';"
+		# Nothing else: Mallard sets its own policies per response (a shared
+		# view sends `Referrer-Policy: no-referrer`), and a value set here
+		# would replace them.
 	}
 }
 

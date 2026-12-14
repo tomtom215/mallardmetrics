@@ -345,7 +345,7 @@ async fn test_pixel_endpoint_records_an_event() {
 
 #[tokio::test]
 async fn test_pixel_always_answers_with_a_gif() {
-    // SI-21: a missing or malformed parameter failed the Query extractor with a
+    // a missing or malformed parameter failed the Query extractor with a
     // text 400 before the handler ran, a broken-image icon in an email client.
     let (state, _dir) = plain_state();
     for uri in [
@@ -527,7 +527,7 @@ async fn test_main_stats_after_ingest() {
     assert_eq!(json["total_events"], 4);
     assert!(json["unique_visitors"].as_u64().unwrap() >= 1);
     assert!(json.get("views_per_visitor").is_some());
-    assert!(json.get("behavioral_available").is_some());
+    assert!(json.get("sessions_available").is_some());
 }
 
 #[tokio::test]
@@ -558,18 +558,12 @@ async fn test_breakdowns_across_every_dimension() {
     seed(&state).await;
 
     for slug in mallard_metrics::query::breakdowns::Dimension::SLUGS {
-        let dim = mallard_metrics::query::breakdowns::Dimension::from_slug(slug).unwrap();
         let response = get(
             &state,
             &format!("/api/stats/breakdown/{slug}?site_id=example.com&period=30d"),
         )
         .await;
-        let expected = if dim.requires_behavioral() && !state.behavioral.is_loaded() {
-            StatusCode::SERVICE_UNAVAILABLE
-        } else {
-            StatusCode::OK
-        };
-        assert_eq!(response.status(), expected, "dimension {slug}");
+        assert_eq!(response.status(), StatusCode::OK, "dimension {slug}");
     }
 }
 
@@ -1658,7 +1652,7 @@ async fn test_setup_is_rate_limited_too() {
 
 #[tokio::test]
 async fn test_login_body_does_not_repeat_the_session_token() {
-    // SI-23: the token is a bearer-equivalent credential. It belongs in the
+    // the token is a bearer-equivalent credential. It belongs in the
     // HttpOnly cookie only; echoing it in the body defeats HttpOnly.
     let (state, _dir) = state_builder()
         .admin_password("correct-horse-battery")
@@ -1745,7 +1739,7 @@ async fn test_login_lockout_cannot_be_dodged_by_rotating_ipv6_addresses() {
 
 #[tokio::test]
 async fn test_auth_endpoints_refuse_a_foreign_origin() {
-    // SI-29: login, setup and logout were outside the CSRF check that guards
+    // login, setup and logout were outside the CSRF check that guards
     // the other state-changing routes.
     let (state, _dir) = state_builder()
         .admin_password("correct-horse-battery")
@@ -2111,7 +2105,8 @@ function page(opts) {
     pushState(_s, _t, to) { url = new URL(to, url); syncLocation(); },
     replaceState(_s, _t, to) { url = new URL(to, url); syncLocation(); },
   };
-  class FakeBlob { constructor(parts) { this.text = parts.join(''); } }
+  const requests = [];
+  const timers = [];
   const doc = {
     currentScript: { getAttribute: (n) => (n in attrs ? attrs[n] : null), src: 'https://stats.test/mallard.js' },
     baseURI: url.href,
@@ -2126,9 +2121,7 @@ function page(opts) {
     location,
     history,
     document: doc,
-    navigator: {
-      sendBeacon(endpoint, blob) { sent.push(JSON.parse(blob.text)); return true; },
-    },
+    navigator: {},
     innerWidth: 1280,
     localStorage: { getItem: () => null },
     addEventListener: add('window'),
@@ -2136,13 +2129,20 @@ function page(opts) {
   };
   win.window = win;
   const ctx = vm.createContext({
-    window: win, document: doc, navigator: win.navigator, URL, Blob: FakeBlob, JSON,
-    XMLHttpRequest: function () { throw new Error('XHR not expected'); }, RegExp,
+    window: win, document: doc, navigator: win.navigator, URL, JSON, RegExp,
+    Request: class { get keepalive() { return false; } },
+    fetch(endpoint, init) {
+      requests.push({ endpoint, init });
+      sent.push(JSON.parse(init.body));
+      return Promise.resolve({ status: 202 });
+    },
+    setTimeout(fn) { timers.push(fn); },
   });
-  vm.runInContext(source, ctx);
+  const load = () => vm.runInContext(source, ctx);
+  load();
   const fire = (who, type, ev) => (listeners[who][type] || []).slice().forEach((f) => f(ev || {}));
   return {
-    sent, win, doc, fire,
+    sent, requests, timers, win, doc, fire, load,
     go(to) { history.pushState(null, '', to); },
     click(link) { fire('document', 'click', { target: { closest: () => link } }); },
   };
@@ -2151,7 +2151,7 @@ function page(opts) {
 const tests = [];
 const test = (name, fn) => tests.push([name, fn]);
 
-test('SI-10: the external referrer is sent once, not on every SPA route', () => {
+test('the external referrer is sent once, not on every SPA route', () => {
   const p = page({ url: 'https://site.test/', referrer: 'https://www.google.com/search?q=x' });
   assert.strictEqual(p.sent.length, 1);
   assert.strictEqual(p.sent[0].r, 'https://www.google.com/search?q=x');
@@ -2164,13 +2164,13 @@ test('SI-10: the external referrer is sent once, not on every SPA route', () => 
   assert.strictEqual(p.sent[3].r, null, 'custom events after navigation');
 });
 
-test('SI-10: a custom event before any navigation still carries the referrer', () => {
+test('a custom event before any navigation still carries the referrer', () => {
   const p = page({ url: 'https://site.test/', referrer: 'https://www.google.com/' });
   p.win.mallard('signup');
   assert.strictEqual(p.sent[1].r, 'https://www.google.com/');
 });
 
-test('SI-11: a hash route is reported as the path', () => {
+test('a hash route is reported as the path', () => {
   const p = page({ url: 'https://site.test/app/#/pricing', attrs: { 'data-hash': 'true' } });
   assert.strictEqual(p.sent[0].u, 'https://site.test/app/pricing');
   p.win.location.hash = '#/docs';
@@ -2181,14 +2181,14 @@ test('SI-11: a hash route is reported as the path', () => {
   assert.strictEqual(p.sent[1].u, 'https://site.test/app/docs');
 });
 
-test('SI-11: the search string survives on a hash route, and a bare fragment is not a route', () => {
+test('the search string survives on a hash route, and a bare fragment is not a route', () => {
   const p = page({ url: 'https://site.test/?utm_source=x#/pricing', attrs: { 'data-hash': 'true' } });
   assert.strictEqual(p.sent[0].u, 'https://site.test/pricing?utm_source=x');
   const q = page({ url: 'https://site.test/page#section', attrs: { 'data-hash': 'true' } });
   assert.strictEqual(q.sent[0].u, 'https://site.test/page#section');
 });
 
-test('SI-11: hashchange counts a route change once even with popstate', () => {
+test('hashchange counts a route change once even with popstate', () => {
   const p = page({ url: 'https://site.test/#/a', attrs: { 'data-hash': 'true' } });
   p.win.history.pushState(null, '', '#/b');
   p.fire('window', 'hashchange');
@@ -2196,7 +2196,7 @@ test('SI-11: hashchange counts a route change once even with popstate', () => {
   assert.strictEqual(p.sent.length, 2);
 });
 
-test('SI-17: a page restored from the back/forward cache is counted', () => {
+test('a page restored from the back/forward cache is counted', () => {
   const p = page({ url: 'https://site.test/' });
   assert.strictEqual(p.sent.length, 1);
   p.fire('window', 'pageshow', { persisted: false });
@@ -2206,7 +2206,7 @@ test('SI-17: a page restored from the back/forward cache is counted', () => {
   assert.strictEqual(p.sent[1].r, null, 'a restore is not a new acquisition');
 });
 
-test('SI-18: a document.prerendering page is counted only when activated', () => {
+test('a document.prerendering page is counted only when activated', () => {
   const p = page({ url: 'https://site.test/', prerendering: true });
   assert.strictEqual(p.sent.length, 0, 'not counted while prerendering');
   p.doc.prerendering = false;
@@ -2215,7 +2215,7 @@ test('SI-18: a document.prerendering page is counted only when activated', () =>
   assert.strictEqual(p.sent.length, 1, 'counted exactly once on activation');
 });
 
-test('SI-18: the legacy prerender visibility state still defers the pageview', () => {
+test('the legacy prerender visibility state still defers the pageview', () => {
   const p = page({ url: 'https://site.test/', visibility: 'prerender' });
   assert.strictEqual(p.sent.length, 0, 'not counted while prerendering');
   p.doc.visibilityState = 'visible';
@@ -2228,7 +2228,7 @@ const link = (href, abs) => ({
   href: abs === undefined ? new URL(href, 'https://site.test/').href : abs,
 });
 
-test('SI-19: outbound and download URLs lose their query and fragment', () => {
+test('outbound and download URLs lose their query and fragment', () => {
   const p = page({ url: 'https://site.test/', attrs: { 'data-outbound': 'true', 'data-downloads': 'true' } });
   p.click(link('https://other.test/path?email=a@b.c&token=s3cret#frag'));
   p.click(link('/files/report.pdf?session=abc#page=2'));
@@ -2236,7 +2236,7 @@ test('SI-19: outbound and download URLs lose their query and fragment', () => {
   assert.strictEqual(JSON.parse(p.sent[2].p).url, 'https://site.test/files/report.pdf');
 });
 
-test('SI-19: data-link-query opts back in', () => {
+test('data-link-query opts back in', () => {
   const p = page({
     url: 'https://site.test/',
     attrs: { 'data-outbound': 'true', 'data-link-query': 'true' },
@@ -2245,11 +2245,69 @@ test('SI-19: data-link-query opts back in', () => {
   assert.strictEqual(JSON.parse(p.sent[1].p).url, 'https://other.test/path?a=1');
 });
 
-test('SI-19: an SVG link (href is an SVGAnimatedString) is classified by its attribute', () => {
+test('an SVG link (href is an SVGAnimatedString) is classified by its attribute', () => {
   const p = page({ url: 'https://site.test/', attrs: { 'data-outbound': 'true' } });
   p.click(link('https://other.test/x', { baseVal: 'https://other.test/x', animVal: 'https://other.test/x' }));
   assert.strictEqual(p.sent.length, 2, 'the outbound click was recognised');
   assert.strictEqual(JSON.parse(p.sent[1].p).url, 'https://other.test/x');
+});
+
+test('events are CORS simple requests: plain text, no credentials, survives unload', () => {
+  const { init } = page({ url: 'https://site.test/' }).requests[0];
+  assert.strictEqual(init.credentials, 'omit');
+  assert.strictEqual(init.keepalive, true);
+  assert.deepStrictEqual(Object.entries(init.headers), [['Content-Type', 'text/plain']]);
+});
+
+test('replaceState counts a new path, not a query edit on the same page', () => {
+  const p = page({ url: 'https://site.test/?utm_source=ad', referrer: 'https://www.google.com/' });
+  p.win.history.replaceState(null, '', '/');
+  p.win.history.replaceState(null, '', '/?q=sh');
+  p.win.history.replaceState(null, '', '/?q=shoe');
+  assert.strictEqual(p.sent.length, 1);
+  p.win.mallard('signup');
+  assert.strictEqual(p.sent[1].r, 'https://www.google.com/', 'still the landing page');
+  p.win.history.replaceState(null, '', '/b');
+  assert.strictEqual(p.sent.length, 3);
+  p.go('/b?page=2');
+  assert.strictEqual(p.sent.length, 4, 'pushState to a new query is a navigation');
+});
+
+test('a second copy of the script does nothing', () => {
+  const p = page({ url: 'https://site.test/' });
+  p.load();
+  p.load();
+  assert.strictEqual(p.sent.length, 1);
+  p.go('/b');
+  assert.strictEqual(p.sent.length, 2);
+});
+
+test('a tracking failure never reaches the host page', () => {
+  const p = page({ url: 'https://site.test/' });
+  const loop = {};
+  loop.self = loop;
+  const statuses = [];
+  p.win.mallard('x', { props: loop, callback: (r) => statuses.push(r.status) });
+  p.timers.forEach((f) => f());
+  assert.deepStrictEqual(statuses, [0]);
+});
+
+test('the callback runs for a visitor who is not tracked', () => {
+  const p = page({ url: 'http://localhost/' });
+  const got = [];
+  p.win.mallard('signup', { callback: (r) => got.push(r) });
+  p.timers.forEach((f) => f());
+  assert.strictEqual(p.sent.length, 0);
+  assert.strictEqual(got.length, 1);
+  assert.strictEqual(got[0].ignored, true);
+});
+
+test('a middle click on an outbound link is counted, a right click is not', () => {
+  const p = page({ url: 'https://site.test/', attrs: { 'data-outbound': 'true' } });
+  const target = { closest: () => link('https://other.test/x') };
+  p.fire('document', 'auxclick', { button: 1, target });
+  p.fire('document', 'auxclick', { button: 2, target });
+  assert.strictEqual(p.sent.length, 2);
 });
 
 let failed = 0;
@@ -2294,7 +2352,7 @@ fn test_tracking_script_behaviour() {
 
 #[tokio::test]
 async fn test_a_cold_dashboard_load_gets_no_429() {
-    // Regression (S-01): a dashboard refresh fires about 31 requests at once
+    // Regression: a dashboard refresh fires about 31 requests at once
     // (ten summary panels, twenty breakdowns) against a default cap of ten
     // concurrent queries, and every request past the tenth was answered 429 on
     // a cold cache. The cache is disabled here so every request runs a query.
@@ -2368,7 +2426,7 @@ async fn test_a_cold_dashboard_load_gets_no_429() {
 
 #[tokio::test]
 async fn test_session_analyses_are_refused_when_timestamps_are_rounded() {
-    // Regression (S-05): gdpr_mode rounds every timestamp to the hour. Sessions,
+    // Regression: gdpr_mode rounds every timestamp to the hour. Sessions,
     // funnels, sequences and flows then compute from events that can no longer
     // be ordered, and used to return confident, meaningless numbers. They must
     // say so instead; analyses that do not depend on intra-hour order must keep
@@ -2406,10 +2464,18 @@ async fn test_session_analyses_are_refused_when_timestamps_are_rounded() {
     // Headline metrics still answer; only the session-derived fields drop out.
     let main = body_json(get(&state, "/api/stats/main?site_id=example.com&period=30d").await).await;
     assert_eq!(main["total_pageviews"], 3);
-    assert_eq!(main["behavioral_available"], false);
+    assert_eq!(main["sessions_available"], false);
     assert_eq!(main["sessions_unavailable_reason"], "timestamps_rounded");
     assert!(main["bounce_rate"].is_null(), "{main}");
     assert!(main["total_sessions"].is_null(), "{main}");
+
+    // "Until now" yesterday cannot be told to better than an hour.
+    for (period, compared) in [("day", false), ("7d", true)] {
+        let uri =
+            format!("/api/stats/main?site_id=example.com&period={period}&compare=previous_period");
+        let main = body_json(get(&state, &uri).await).await;
+        assert_eq!(main["comparison"].is_object(), compared, "{main}");
+    }
 
     // Unaffected analyses.
     for uri in [
@@ -2423,7 +2489,7 @@ async fn test_session_analyses_are_refused_when_timestamps_are_rounded() {
 
 #[tokio::test]
 async fn test_a_lone_start_date_is_a_bad_request() {
-    // Regression (S-09): it used to be ignored and the 30-day default answered.
+    // Regression: it used to be ignored and the 30-day default answered.
     let (state, _dir) = plain_state();
     let response = get(
         &state,
@@ -2549,103 +2615,148 @@ async fn test_raw_export_with_nothing_to_export_is_still_a_valid_file() {
 }
 
 #[tokio::test]
-async fn test_raw_export_streams_with_back_pressure_and_stops_when_the_client_leaves() {
-    use std::time::Duration;
+async fn test_a_client_that_does_not_read_its_export_holds_nothing_else_up() {
     let (state, _dir) = plain_state();
-    // Many more chunks (10,000 rows each) than the channel and the socket can
-    // hold, so a producer that ignored back-pressure would run to the end.
     insert_rows(&state, "stream.test", EXPORT_DAY, 80_000);
+    let uri = raw_export_uri("stream.test", "csv");
+    let exports = state.data_dir.join("exports");
+    let files = || std::fs::read_dir(&exports).unwrap().count();
 
-    let response = get(&state, &raw_export_uri("stream.test", "csv")).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let mut body = response.into_body();
+    // Several megabytes, none of them read.
+    let unread = get(&state, &uri).await;
+    assert_eq!(unread.status(), StatusCode::OK);
+    assert!(state.tier_lock.try_read().is_some());
+    drop(state.tier_lock.write());
+    assert!(state.readers.try_acquire().is_some());
+    assert_eq!(state.query_semaphore.available_permits(), 10);
 
-    // Let the producer fill the channel and block on it.
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    // The export still holds the shared tier lock, so an exclusive request (a
-    // flush or compaction) cannot get it: the query has not run to completion,
-    // which it would have, in milliseconds, if the rows were being collected.
-    let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
-    let tier = state.tier_lock.clone();
-    let writer = std::thread::spawn(move || {
-        let _exclusive = tier.write();
-        let _ = acquired_tx.send(());
-    });
-    assert!(
-        acquired_rx
-            .recv_timeout(Duration::from_millis(400))
-            .is_err(),
-        "the export finished without anyone reading it: it is not streaming"
-    );
-    assert!(
-        state.query_semaphore.available_permits() < 10,
-        "the export should still hold its query slot"
+    // One export file at a time bounds the disk they use.
+    assert_eq!(files(), 1);
+    assert_eq!(
+        get(&state, &uri).await.status(),
+        StatusCode::TOO_MANY_REQUESTS
     );
 
-    // Reading makes progress...
-    let frame = body.frame().await.expect("a frame").expect("no error");
-    assert!(frame.is_data());
-
-    // ...and walking away releases everything promptly.
-    drop(body);
-    acquired_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("the producer kept the tier lock after the client left");
-    writer.join().unwrap();
-    for _ in 0..100 {
-        if state.query_semaphore.available_permits() == 10 {
+    // Leaving deletes the file and lets the next one start.
+    drop(unread);
+    for _ in 0..250 {
+        if files() == 0 {
+            assert_eq!(get(&state, &uri).await.status(), StatusCode::OK);
             return;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    panic!("the query slot was not returned after the client left");
+    panic!("the export file outlived its client");
 }
 
-// A multi-thread runtime: the producer's stall timeout is a tokio timer, and on
-// the default single-thread test runtime it is only driven when the test thread
-// itself wakes. The test thread then drains the channel in the same moment, so
-// under load the producer lost the race and the export "ended cleanly". With
-// worker threads the timer fires while the test is still stalled, as it does in
-// the server.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_a_client_that_stops_reading_gets_a_truncated_body_not_a_clean_end() {
-    use mallard_metrics::api::stats::QueryLimits;
-    use std::time::Duration;
-    // The deadline bounds DuckDB's own work (a debug build sorting 50,000 rows
-    // on a busy machine needs a good fraction of a second) and is also the
-    // longest the producer waits for the client to take a chunk, so it is
-    // generous and the stall below is longer still.
-    let (state, _dir) = state_builder()
-        .query_limits(QueryLimits {
-            queue_wait: Duration::from_secs(5),
-            deadline: Duration::from_secs(2),
-        })
-        .build();
-    // More than the first chunk, the two the channel holds, and the one the
-    // producer is blocked sending.
-    insert_rows(&state, "stream.test", EXPORT_DAY, 50_000);
-
-    let response = get(&state, &raw_export_uri("stream.test", "csv")).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let mut body = response.into_body();
-
-    // Stall well past the deadline (and past scheduling delay under load), then
-    // read what is left.
-    tokio::time::sleep(Duration::from_millis(6000)).await;
-    let mut aborted = false;
-    let mut bytes = 0usize;
-    while let Some(frame) = body.frame().await {
-        let Ok(frame) = frame else {
-            aborted = true;
-            break;
-        };
-        bytes += frame.into_data().map_or(0, |d| d.len());
-    }
+#[tokio::test]
+async fn test_an_abandoned_export_leaves_no_file() {
+    let (state, _dir) = plain_state();
+    insert_rows(&state, "stream.test", EXPORT_DAY, 10);
+    // The only connection is busy, so the export is still queued when its
+    // client gives up.
+    let busy = state.readers.acquire();
+    let uri = raw_export_uri("stream.test", "csv");
+    let request = get(&state, &uri);
     assert!(
-        aborted,
-        "the body ended cleanly after {bytes} bytes: a truncated export would look complete"
+        tokio::time::timeout(std::time::Duration::from_millis(200), request)
+            .await
+            .is_err()
     );
+    drop(busy);
+    let exports = state.data_dir.join("exports");
+    for _ in 0..250 {
+        if std::fs::read_dir(&exports).unwrap().count() == 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("the abandoned export left its file behind");
+}
+
+#[tokio::test]
+async fn test_health_answers_while_every_connection_is_busy() {
+    let (state, _dir) = plain_state();
+    let _busy = state.readers.acquire();
+    let soon = std::time::Duration::from_secs(1);
+    for uri in ["/health/ready", "/health/detailed"] {
+        let response = tokio::time::timeout(soon, get(&state, uri))
+            .await
+            .expect("a health check must not wait for a query");
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+    }
+}
+
+// Held across the await on purpose: it is what the request is stuck behind.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn test_an_erasure_whose_client_left_still_clears_the_cache() {
+    let (state, _dir) = state_builder()
+        .admin_password("correct horse battery staple")
+        .cache_ttl_secs(300)
+        .build();
+    insert_rows(&state, "erase.test", EXPORT_DAY, 5);
+    state.query_cache.insert(
+        mallard_metrics::query::cache::cache_key("main", "erase.test", &[]),
+        "personal data",
+    );
+    let token = state.sessions.create_session("admin");
+    let app = mallard_metrics::server::build_router(Arc::clone(&state));
+    let request = axum::http::Request::builder()
+        .method("DELETE")
+        .uri(format!(
+            "/api/gdpr/erase?site_id=erase.test&start_date={EXPORT_DAY}&end_date={EXPORT_DAY}"
+        ))
+        .header("cookie", format!("mm_session={token}"))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    // Something else holds the tiers, as a flush would, and the client gives up.
+    let tier = state.tier_lock.write();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(200), app.oneshot(request))
+            .await
+            .is_err()
+    );
+    assert!(!state.query_cache.is_empty());
+    drop(tier);
+    for _ in 0..250 {
+        if state.query_cache.is_empty() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("the erased site's cached results were still served");
+}
+
+#[tokio::test]
+async fn test_an_event_named_star_is_not_every_event() {
+    let (state, _dir) = state_builder().cache_ttl_secs(300).build();
+    for (name, plan) in [("buy", "pro"), ("trial", "free")] {
+        state
+            .buffer
+            .conn()
+            .lock()
+            .execute(
+                "INSERT INTO events (site_id, visitor_id, timestamp, event_name, pathname, props)
+                 VALUES ('p.test', 'v', CAST(? AS TIMESTAMP), ?, '/', ?)",
+                duckdb::params![
+                    format!("{EXPORT_DAY} 10:00:00"),
+                    name,
+                    format!(r#"{{"plan":"{plan}"}}"#)
+                ],
+            )
+            .unwrap();
+    }
+    let uri = format!(
+        "/api/stats/property-values?site_id=p.test&key=plan\
+         &start_date={EXPORT_DAY}&end_date={EXPORT_DAY}"
+    );
+    let count = |body: serde_json::Value| body.as_array().unwrap().len();
+    assert_eq!(
+        count(body_json(get(&state, &format!("{uri}&event=*")).await).await),
+        0
+    );
+    assert_eq!(count(body_json(get(&state, &uri).await).await), 2);
 }
 
 #[tokio::test]

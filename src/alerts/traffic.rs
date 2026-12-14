@@ -113,7 +113,8 @@ pub fn judge(site: &str, s: &Sample, p: &Params, firing: Firing) -> Vec<(String,
         let threshold = f64::from(p.drop_percent);
         let id = drop_id(site);
         if quiet {
-            out.push((id, Observation::Clear));
+            // Too few to judge either way. An outage that began in a busy hour is
+            // not over because a quiet one has arrived.
         } else if -change >= threshold {
             out.push((
                 id.clone(),
@@ -140,7 +141,8 @@ pub fn judge(site: &str, s: &Sample, p: &Params, firing: Firing) -> Vec<(String,
         let threshold = f64::from(p.rise_percent);
         let id = rise_id(site);
         if quiet {
-            out.push((id, Observation::Clear));
+            // Too few to judge either way. An outage that began in a busy hour is
+            // not over because a quiet one has arrived.
         } else if change >= threshold {
             out.push((
                 id.clone(),
@@ -314,13 +316,13 @@ mod tests {
     fn the_volume_floor_keeps_quiet_sites_silent() {
         // 3 -> 1 is -67% but nobody should be paged for it.
         let out = judge("s", &sample(1, &[3, 3, 3, 3]), &P, Firing::default());
-        assert_eq!(verdict(&out, &drop_id("s")), "clear");
-        assert_eq!(verdict(&out, &rise_id("s")), "clear");
+        assert_eq!(verdict(&out, &drop_id("s")), "silent");
+        assert_eq!(verdict(&out, &rise_id("s")), "silent");
         // A mean of exactly the floor is judged.
         let out = judge("s", &sample(10, &[50, 50, 50, 50]), &P, Firing::default());
         assert_eq!(verdict(&out, &drop_id("s")), "firing");
         let out = judge("s", &sample(10, &[49, 49, 49, 49]), &P, Firing::default());
-        assert_eq!(verdict(&out, &drop_id("s")), "clear");
+        assert_eq!(verdict(&out, &drop_id("s")), "silent");
     }
 
     #[test]

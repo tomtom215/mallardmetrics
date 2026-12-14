@@ -10,8 +10,8 @@
 #   1. the binary is a dynamic ELF whose DT_NEEDED entries are limited to the
 #      libraries a minimal glibc runtime provides (libc, libm, libgcc_s,
 #      libstdc++ and the loader). A musl or otherwise unexpected dependency fails.
-#   2. no versioned glibc symbol is newer than max-glibc (default 2.36, the
-#      glibc of Debian 12 / gcr.io/distroless/cc-debian12).
+#   2. no versioned glibc symbol is newer than max-glibc (default 2.36, Debian 12:
+#      the oldest system the released binary promises to run on).
 #   3. no GLIBCXX symbol is newer than max-glibcxx (default 3.4.30, the
 #      libstdc++ of Debian 12).
 #
@@ -68,7 +68,7 @@ echo "$BIN: needs glibc ${glibc:-none} (max ${MAX_GLIBC}), libstdc++ GLIBCXX ${g
 
 if [ -n "$glibc" ] && ! at_most "$glibc" "$MAX_GLIBC"; then
   echo "FAIL requires glibc $glibc but the runtime provides $MAX_GLIBC."
-  echo "     Build on an older base image (rust:<ver>-bookworm, ubuntu-22.04)."
+  echo "     Build on an older base image (rust:<ver>-bookworm)."
   fail=1
 fi
 if [ -n "$glibcxx" ] && ! at_most "$glibcxx" "$MAX_GLIBCXX"; then

@@ -51,7 +51,7 @@ impl Snapshot {
             last_flush_success_unix: i64::try_from(load(&state.last_flush_success_unix))
                 .unwrap_or(0),
             write_trouble_total: load(&state.flush_failures_total)
-                + load(&state.buffer.flush_failures)
+                + load(&state.buffer.commit_failures)
                 + load(&state.buffer.dropped_events),
             evictions_total: load(ratelimit) + load(ip_ratelimit),
             behavioral_loaded: state.behavioral.is_loaded(),
@@ -171,7 +171,7 @@ pub fn evaluate(mem: &mut Memory, snap: &Snapshot, p: &Params) -> Vec<(String, O
             id: "behavioral_extension_missing".to_string(),
             severity: Severity::Warning,
             category: "operational",
-            summary: "The behavioral extension is not loaded: funnels, retention, sessions, \
+            summary: "The behavioral extension is not loaded: funnels, retention, \
                       sequences and flow answer 503"
                 .to_string(),
             site_id: None,

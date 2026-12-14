@@ -1,0 +1,8 @@
+# Day-to-day commands link the official DuckDB library (downloaded once) instead
+# of compiling it from source, which takes minutes. Plain `cargo build` still
+# compiles it: that is what ships.
+[alias]
+lint = "clippy --locked --all-targets --no-default-features --features prebuilt,testing"
+tests = "test --locked --all-targets --no-default-features --features prebuilt,testing"
+docs = "doc --locked --no-deps --no-default-features --features prebuilt,testing"
+dev = "build --locked --no-default-features --features prebuilt"

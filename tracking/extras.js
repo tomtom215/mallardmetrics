@@ -49,8 +49,12 @@
     );
   }
 
+  function pathKey() {
+    return loc.pathname + (hashRoutes ? loc.hash : '');
+  }
+
   function pageKey() {
-    return loc.pathname + loc.search + (hashRoutes ? loc.hash : '');
+    return pathKey() + loc.search;
   }
 
   function active() {
@@ -70,7 +74,7 @@
 
   function measure() {
     if (!wantScroll || page.sent || page.depth === 100) return;
-      var pct =
+    var pct =
       ((window.pageYOffset + window.innerHeight + 2) /
         (document.documentElement.scrollHeight || 1)) * 100;
     var b = pct >= 100 ? 100 : pct >= 75 ? 75 : pct >= 50 ? 50 : pct >= 25 ? 25 : 0;
@@ -96,7 +100,7 @@
   }
 
   function start() {
-    var p = (page = { key: pageKey(), url: pageUrl(), depth: 0, ms: 0, at: 0, sent: false });
+    var p = (page = { key: pageKey(), path: pathKey(), url: pageUrl(), depth: 0, ms: 0, at: 0, sent: false });
     resume();
     measure();
     if (sel404 || title404) {
@@ -106,8 +110,13 @@
     }
   }
 
-  var changed = guard(function () {
+  // Same rule as the main tracker: replaceState is a new page only on a new path.
+  var changed = guard(function (replaced) {
     if (pageKey() === page.key) return;
+    if (replaced === true && pathKey() === page.path) {
+      page.key = pageKey();
+      return;
+    }
     flush();
     start();
   });
@@ -117,7 +126,7 @@
     if (typeof original !== 'function') return;
     window.history[m] = function () {
       var result = original.apply(this, arguments);
-      changed();
+      changed(m === 'replaceState');
       return result;
     };
   });

@@ -55,6 +55,8 @@ enum Reply {
     Hang,
     /// Close without answering.
     Close,
+    /// These bytes, then close.
+    Raw(String),
 }
 
 struct Receiver {
@@ -145,6 +147,9 @@ async fn respond<S: AsyncWriteExt + Unpin>(s: &mut S, reply: &Reply) {
         }
         Reply::Hang => tokio::time::sleep(Duration::from_secs(60)).await,
         Reply::Close => {}
+        Reply::Raw(bytes) => {
+            let _ = s.write_all(bytes.as_bytes()).await;
+        }
     }
 }
 
@@ -254,6 +259,7 @@ fn policy(url: &str, attempts: u32) -> DeliveryPolicy {
         max_attempts: attempts,
         backoff_base: Duration::from_millis(5),
         backoff_cap: Duration::from_millis(20),
+        round_pause: Duration::from_millis(20),
     }
 }
 
@@ -532,10 +538,45 @@ async fn a_receiver_that_never_answers_times_out() {
 }
 
 #[tokio::test]
-async fn a_connection_closed_without_a_response_is_a_failure() {
-    let rx = receiver(vec![Reply::Close]).await;
-    let rig = local_rig(rx.addr, 1, Duration::from_secs(5));
-    assert!(deliver(&rig, &note(Kind::Alert)).await.is_err());
+async fn a_connection_closed_without_a_response_is_retried() {
+    let rx = receiver(vec![Reply::Close, Reply::Status(200)]).await;
+    let rig = local_rig(rx.addr, 2, Duration::from_secs(5));
+    assert_eq!(deliver(&rig, &note(Kind::Alert)).await, Ok(2));
+}
+
+#[tokio::test]
+async fn unusual_but_valid_responses_are_understood() {
+    let many_headers: String = "X-Trace: v\r\n".repeat(100);
+    for head in [
+        "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\r\n".to_string(),
+        "HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n".to_string(),
+        format!("HTTP/1.1 200 OK\r\n{many_headers}\r\n"),
+    ] {
+        let rx = receiver(vec![Reply::Raw(head.clone())]).await;
+        let rig = local_rig(rx.addr, 1, Duration::from_secs(5));
+        assert_eq!(deliver(&rig, &note(Kind::Alert)).await, Ok(1), "{head:.40}");
+    }
+}
+
+#[tokio::test]
+async fn a_notification_outlives_a_receiver_outage() {
+    // Three rounds of two attempts fail before the receiver is back.
+    let mut script = vec![Reply::Status(503); 6];
+    script.push(Reply::Status(200));
+    let rx = receiver(script).await;
+    let rig = local_rig(rx.addr, 2, Duration::from_secs(5));
+    let metrics = Arc::clone(&rig.metrics);
+    let handle = handle_with_worker(rig.deliverer, &metrics);
+    handle.notifier.enqueue(note(Kind::Alert));
+    for _ in 0..250 {
+        if metrics.sent_count(Kind::Alert) == 1 {
+            assert_eq!(rx.seen.lock().len(), 7);
+            handle.shutdown(Duration::from_secs(1)).await;
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the notification was lost");
 }
 
 // ── address policy at connect time ──────────────────────────────────────────
@@ -720,6 +761,7 @@ fn pki(names: &[&str]) -> Pki {
         rcgen::CertificateParams::new(names.iter().map(|s| (*s).to_string()).collect::<Vec<_>>())
             .unwrap();
     let cert = params.self_signed(&key).unwrap();
+    #[allow(deprecated)] // see alerts::client
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let server = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -987,6 +1029,38 @@ fn handle_with_worker(deliverer: Deliverer, metrics: &Arc<AlertMetrics>) -> Aler
         closing,
         tasks: vec![worker],
     }
+}
+
+#[tokio::test]
+async fn one_message_the_receiver_cannot_take_does_not_hold_up_the_rest() {
+    // The first message is answered 500, whatever comes after is accepted.
+    let rx = receiver(vec![Reply::Status(500), Reply::Status(200)]).await;
+    let rig = local_rig(rx.addr, 1, Duration::from_secs(5));
+    let notifier = Notifier::new(8, Arc::clone(&rig.metrics));
+    let named = |text: &str| Notification {
+        text: text.to_string(),
+        ..note(Kind::Alert)
+    };
+    notifier.enqueue(named("first"));
+    notifier.enqueue(named("second"));
+    let (closing, closed) = watch::channel(false);
+    let worker = tokio::spawn(notifier.clone().run_worker(rig.deliverer, closed));
+
+    let started = Instant::now();
+    while rx.seen.lock().len() < 3 {
+        assert!(started.elapsed() < Duration::from_secs(5), "not delivered");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let order: Vec<bool> = rx
+        .seen
+        .lock()
+        .iter()
+        .map(|r| String::from_utf8_lossy(&r.body).contains("second"))
+        .collect();
+    assert_eq!(order, [false, true, false]);
+    notifier.close();
+    closing.send(true).unwrap();
+    worker.await.unwrap();
 }
 
 #[tokio::test]

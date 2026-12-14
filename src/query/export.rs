@@ -74,10 +74,7 @@ pub const MAX_RAW_ROWS: usize = 1_000_000;
 
 /// Build a daily export.
 ///
-/// Each row carries the top page and source *for that day*. The previous export
-/// computed a single top page and a single top source for the entire period and
-/// then repeated those two strings on every row, which made the columns look
-/// like per-day data while carrying none.
+/// Each row carries the top page and source *for that day*.
 ///
 /// # Errors
 ///
@@ -88,7 +85,7 @@ pub fn query_daily_export(
 ) -> Result<Vec<DailyRow>, duckdb::Error> {
     let buckets = super::timeseries::query_timeseries(conn, scope, Granularity::Day)?;
     let top_pages = query_daily_top(conn, scope, "pathname")?;
-    let top_sources = query_daily_top(conn, scope, "referrer_source")?;
+    let top_sources = query_daily_top(conn, &scope.clone().attributed(), "referrer_source")?;
 
     Ok(buckets
         .into_iter()
@@ -151,8 +148,7 @@ fn query_daily_top(
         .query_map(duckdb::params_from_iter(scope.params()), |row| {
             Ok((row.get(0)?, row.get(1)?))
         })?
-        .filter_map(Result::ok)
-        .collect();
+        .collect::<Result<_, _>>()?;
     Ok(rows)
 }
 
@@ -223,9 +219,7 @@ fn read_raw_row(row: &duckdb::Row<'_>) -> Result<Vec<Option<String>>, duckdb::Er
 ///
 /// # Errors
 ///
-/// Returns an error if the query fails or a row cannot be read. A row that
-/// cannot be read used to be dropped silently, which produced an export that
-/// looked complete and was not.
+/// Returns an error if the query fails or a row cannot be read.
 pub fn query_raw_export(
     conn: &Connection,
     scope: &QueryScope,
@@ -238,24 +232,15 @@ pub fn query_raw_export(
     .collect()
 }
 
-/// Export raw events in chunks of at most `chunk_rows`, handing each to `sink`
-/// instead of collecting them (S-12).
+/// Hand raw events to `sink` in chunks of at most `chunk_rows`.
 ///
-/// Peak memory is one chunk plus whatever the sink retains, rather than the
-/// whole result several times over. `sink` returns `false` to stop early, for
-/// example when the HTTP client has gone away. Returns the number of rows
-/// delivered.
-///
-/// The statement stays open across chunks, so the caller must keep whatever
-/// protects the read (the tier read lock, and the connection) for the whole
-/// call. A handler streaming to a socket would run this on a blocking thread
-/// and push each chunk into a bounded channel.
+/// Memory stays at one chunk however many rows match. `sink` returns `false` to
+/// stop early. Returns the number of rows delivered.
 ///
 /// # Errors
 ///
 /// Returns an error if the query fails or a row cannot be read. Chunks already
-/// delivered cannot be recalled, so a streaming consumer must treat an error as
-/// a truncated body.
+/// delivered cannot be recalled.
 pub fn stream_raw_export<F>(
     conn: &Connection,
     scope: &QueryScope,
@@ -288,6 +273,45 @@ where
         sink(&chunk);
     }
     Ok(delivered)
+}
+
+/// Write raw events to the file at `path`.
+///
+/// # Errors
+///
+/// The outer error is the query's, the inner one the file's.
+pub fn write_raw_export(
+    conn: &Connection,
+    scope: &QueryScope,
+    limit: usize,
+    format: ExportFormat,
+    path: &std::path::Path,
+) -> Result<std::io::Result<()>, duckdb::Error> {
+    use std::io::Write;
+    let mut file = match std::fs::File::create(path) {
+        Ok(file) => std::io::BufWriter::new(file),
+        Err(e) => return Ok(Err(e)),
+    };
+    let (open, close) = match format {
+        ExportFormat::Csv => (csv_header_line(RAW_COLUMNS), ""),
+        ExportFormat::Json => (JSON_STREAM_OPEN.to_string(), JSON_STREAM_CLOSE),
+    };
+    let mut written = file.write_all(open.as_bytes());
+    let mut first = true;
+    stream_raw_export(conn, scope, limit, EXPORT_CHUNK_ROWS, |rows| {
+        let text = match format {
+            ExportFormat::Csv => csv_rows(rows),
+            ExportFormat::Json => raw_json_chunk(rows, first),
+        };
+        first = false;
+        if written.is_ok() {
+            written = file.write_all(text.as_bytes());
+        }
+        written.is_ok()
+    })?;
+    Ok(written
+        .and_then(|()| file.write_all(close.as_bytes()))
+        .and_then(|()| file.flush()))
 }
 
 /// Escape a CSV field.
@@ -578,7 +602,7 @@ mod tests {
 
     #[test]
     fn test_streamed_export_equals_the_materialised_one() {
-        // S-12: the chunked path must produce exactly the bytes the
+        // the chunked path must produce exactly the bytes the
         // collect-everything path does, for CSV and JSON, whatever the chunking.
         let db = seeded(7);
         let sc = scope("2024-01-15", "2024-01-16");

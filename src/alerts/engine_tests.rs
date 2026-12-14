@@ -242,6 +242,34 @@ async fn the_volume_floor_keeps_a_quiet_site_silent() {
 }
 
 #[tokio::test]
+async fn an_outage_is_not_over_because_a_quiet_hour_came() {
+    let mut r = seeded(100, 4, 0, |c| c.operational = false);
+    r.engine.tick().await;
+    assert_eq!(traffic_alerts(&r).len(), 1);
+    // The next hour is always quiet, and the site is still down.
+    for w in 1..=4 {
+        let hour = at(21, 6, 0) - ChronoDuration::weeks(w);
+        r.pageviews(SITE, hour, 10, "/", None);
+    }
+    r.clock.set(at(21, 7, 10));
+    r.engine.tick().await;
+    assert!(traffic_alerts(&r).is_empty());
+    assert_eq!(r.engine.active_alerts(), 1);
+}
+
+#[test]
+fn a_long_flush_interval_is_not_a_stalled_flush() {
+    let settings = AlertSettings::default();
+    let threshold = |interval| {
+        EngineConfig::from_settings(&settings, &[], interval)
+            .ops
+            .flush_stalled_secs
+    };
+    assert_eq!(threshold(60), 600);
+    assert_eq!(threshold(900), 2700);
+}
+
+#[tokio::test]
 async fn too_little_history_is_not_judged_and_missing_weeks_are_not_zeros() {
     let mut r = seeded(100, 1, 0, |_| {});
     r.engine.tick().await;
@@ -343,6 +371,12 @@ async fn the_daily_report_summarises_yesterday_against_the_day_before() {
     assert!(r.drain().is_empty(), "nothing due yet");
 
     r.clock.set(at(21, 8, 1));
+    r.engine.tick().await;
+    assert!(
+        r.drain().is_empty(),
+        "the last events may still be arriving"
+    );
+    r.clock.set(at(21, 8, 2));
     r.engine.tick().await;
     let sent = r.drain();
     assert_eq!(sent.len(), 1, "daily only; the weekly one is due Mondays");

@@ -19,11 +19,7 @@
 #   11. Installs a daily consistent backup (deploy/backup.sh) as a cron job
 #   12. Prints a post-setup summary and checklist
 #
-# Usage:
-#   curl -fsSL https://raw.githubusercontent.com/tomtom215/mallardmetrics/main/deploy/setup.sh \
-#     | sudo bash
-#
-# Or clone the repo first (recommended — lets you inspect the script):
+# Usage (it builds and runs from the repository, so it needs a clone):
 #   git clone https://github.com/tomtom215/mallardmetrics.git
 #   cd mallardmetrics/deploy
 #   sudo bash setup.sh
@@ -51,6 +47,11 @@ section() { echo -e "\n${BOLD}${CYAN}══════════════�
             echo -e "${BOLD}${CYAN}  $*${RESET}"; \
             echo -e "${BOLD}${CYAN}══════════════════════════════════════════════════${RESET}"; }
 ask()     { echo -en "${YELLOW}[INPUT]${RESET} $* "; }
+
+# The documented MM_* variables, under the names .env uses.
+DOMAIN="${DOMAIN:-${MM_DOMAIN:-}}"
+ACME_EMAIL="${ACME_EMAIL:-${MM_EMAIL:-}}"
+CLOUDFLARE_API_TOKEN="${CLOUDFLARE_API_TOKEN:-${MM_CF_TOKEN:-}}"
 
 # ── Constants ─────────────────────────────────────────────────────────────────
 MALLARD_DIR="/srv/mallard"
@@ -150,7 +151,7 @@ cp "$SSHD_CONFIG" "$SSHD_BACKUP"
 info "sshd_config backed up to $SSHD_BACKUP"
 
 # Apply hardened settings via a drop-in file (non-destructive)
-cat > /etc/ssh/sshd_config.d/99-mallard-hardening.conf <<'EOF'
+cat > /etc/ssh/sshd_config.d/00-mallard-hardening.conf <<'EOF'
 # Mallard Metrics — SSH hardening
 PermitRootLogin no
 PasswordAuthentication no
@@ -168,8 +169,17 @@ PrintMotd no
 PermitEmptyPasswords no
 EOF
 
-# Reload SSH (not restart — preserves current session)
-systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
+# sshd keeps the first value it reads, so another file (cloud images ship one)
+# could still win. Ask sshd what it will really do before claiming anything.
+sshd -t || die "The SSH configuration is invalid; not reloading it."
+EFFECTIVE_SSH="$(sshd -T)"
+for want in "permitrootlogin no" "passwordauthentication no"; do
+    grep -qx "$want" <<<"$EFFECTIVE_SSH" ||
+        die "sshd would not apply '$want': another file in /etc/ssh sets it first. Fix that and run this again."
+done
+# Reload, not restart: the current session survives.
+systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null ||
+    die "Could not reload SSH, so the hardening is not active."
 ok "SSH hardened (root login and password auth disabled)."
 
 # ── 3. Firewall (UFW) ─────────────────────────────────────────────────────────
@@ -441,9 +451,9 @@ else
     set_env "CLOUDFLARE_API_TOKEN"  "Cloudflare API token (Zone:DNS:Edit)"
 
     info "Generating strong secrets automatically ..."
-    GENERATED_SECRET="$(openssl rand -base64 48)"
-    GENERATED_PASSWORD="$(openssl rand -base64 24 | tr -d '=+/' | head -c 32)"
-    GENERATED_METRICS_TOKEN="$(openssl rand -hex 32)"
+    GENERATED_SECRET="${MM_SECRET:-$(openssl rand -base64 48)}"
+    GENERATED_PASSWORD="${MM_ADMIN_PASS:-$(openssl rand -base64 24 | tr -d '=+/' | head -c 32)}"
+    GENERATED_METRICS_TOKEN="${MM_METRICS_TOKEN:-$(openssl rand -hex 32)}"
 
     set_kv MALLARD_SECRET "$GENERATED_SECRET"
     set_kv MALLARD_ADMIN_PASSWORD "$GENERATED_PASSWORD"
@@ -482,7 +492,7 @@ fi
 
 # Mallard runs on an internal network with no route to the internet, so it can
 # never download the DuckDB `behavioral` extension itself. Without it funnels,
-# retention, sessions, sequences and flow answer 503. Seed it once from a
+# retention, sequences and flow answer 503. Seed it once from a
 # throwaway container on the default (routable) network; it lands in
 # ${DATA_DIR}/extensions and is loaded from disk from then on. The flags mirror
 # the production container's restrictions, which also proves they work.
@@ -493,7 +503,7 @@ if docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges:t
     ok "behavioral extension installed."
 else
     warn "Could not install the behavioral extension (no outbound network, or a"
-    warn "musl-based image). Funnels, retention, sessions, sequences and flow will"
+    warn "musl-based image). Funnels, retention, sequences and flow will"
     warn "answer 503 until it is: docker run --rm --user ${MALLARD_UID}:${MALLARD_UID} \\"
     warn "  -v ${DATA_DIR}:/data ${MALLARD_IMAGE_REF} --install-extension"
 fi
@@ -514,27 +524,28 @@ if [[ "$HTTP_CODE" == "200" ]]; then
     ok "Health check passed — Mallard Metrics is live at https://${DOMAIN_VAL}"
 else
     warn "Health check returned HTTP ${HTTP_CODE}. Caddy may still be obtaining the certificate."
-    info "Check logs with: docker compose -f deploy/docker-compose.production.yml logs -f"
+    info "Check logs with: sudo docker compose -f deploy/docker-compose.production.yml logs -f"
 fi
 
 # ── 11. Maintenance cron jobs ─────────────────────────────────────────────────
 section "Maintenance cron jobs"
 
 # Daily backup. deploy/backup.sh stops Mallard briefly so the DuckDB file and its
-# write-ahead log are copied consistently; the previous cron job rsync-ed the
-# live database, which can produce a copy that does not open. Snapshots go to a
+# write-ahead log are copied consistently. Snapshots go to a
 # separate directory; point MALLARD_BACKUP_DIR at another disk or an off-site
 # mount for protection against losing the host.
 mkdir -p "$BACKUP_DIR"
 chmod 700 "$BACKUP_DIR"
 cat > /etc/cron.d/mallard-backup <<EOF
 # Daily Mallard Metrics backup (brief stop, consistent copy, 14 snapshots kept)
-30 2 * * * root MALLARD_DATA_HOST_DIR=${DATA_DIR} MALLARD_BACKUP_DIR=${BACKUP_DIR} ${DEPLOY_DIR}/backup.sh 2>&1 | logger -t mallard-backup
+# Cron mails what this prints, which is nothing unless the backup fails.
+SHELL=/bin/bash
+30 2 * * * root MALLARD_DATA_HOST_DIR=${DATA_DIR} MALLARD_BACKUP_DIR=${BACKUP_DIR} ${DEPLOY_DIR}/backup.sh 2>&1 | logger -t mallard-backup; [ "\${PIPESTATUS[0]}" -eq 0 ] || echo "The Mallard Metrics backup failed; see: journalctl -t mallard-backup"
 EOF
 chmod 644 /etc/cron.d/mallard-backup
 ok "Daily backup cron installed (${DEPLOY_DIR}/backup.sh -> ${BACKUP_DIR}, mode 700)."
 warn "Backups on the same disk do not survive losing the disk: mount remote storage at"
-warn "${BACKUP_DIR} or sync it off-site."
+warn "${BACKUP_DIR} or sync it off-site. They are NOT encrypted: the data volume is, they are not."
 
 # ── 12. Post-setup summary ────────────────────────────────────────────────────
 section "Setup complete"
@@ -559,8 +570,8 @@ echo "  [ ] Copy a backup off this machine and test a restore from ${BACKUP_DIR}
 echo "  [ ] Set up external monitoring (UptimeRobot, Better Uptime, etc.)"
 echo ""
 echo -e "${BOLD}Useful commands:${RESET}"
-echo "  docker compose -f ${REPO_ROOT}/deploy/docker-compose.production.yml logs -f"
-echo "  docker compose -f ${REPO_ROOT}/deploy/docker-compose.production.yml ps"
-echo "  docker compose -f ${REPO_ROOT}/deploy/docker-compose.production.yml restart mallard"
-echo "  ${DEPLOY_DIR}/backup.sh   # Take a consistent backup now (stops Mallard briefly)"
+echo "  sudo docker compose -f ${REPO_ROOT}/deploy/docker-compose.production.yml logs -f"
+echo "  sudo docker compose -f ${REPO_ROOT}/deploy/docker-compose.production.yml ps"
+echo "  sudo docker compose -f ${REPO_ROOT}/deploy/docker-compose.production.yml restart mallard"
+echo "  sudo ${DEPLOY_DIR}/backup.sh   # Take a consistent backup now (stops Mallard briefly)"
 echo ""

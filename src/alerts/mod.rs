@@ -101,8 +101,8 @@ pub struct EngineConfig {
     pub report_weekday: chrono::Weekday,
     pub renotify: Duration,
     pub check_interval: Duration,
-    /// After an hour ends, wait this long for its events to be flushed.
-    pub flush_grace: ChronoDuration,
+    /// After an hour or a day ends, wait this long for its last events to be stored.
+    pub settle: ChronoDuration,
 }
 
 /// How many times a failing report is retried (one try per evaluation pass,
@@ -119,13 +119,14 @@ impl EngineConfig {
                 rise_percent: s.traffic_rise_percent,
                 min_pageviews: s.traffic_min_pageviews,
             });
-        // Events become visible at the next flush; wait two intervals, never
-        // less than two minutes.
-        let grace = secs(flush_interval_secs.saturating_mul(2)).max(120);
         Self {
             operational: s.operational,
             ops: ops::Params {
-                flush_stalled_secs: secs(s.flush_stalled_secs),
+                // A healthy server is silent for a whole interval between flushes.
+                flush_stalled_secs: secs(
+                    s.flush_stalled_secs
+                        .max(flush_interval_secs.saturating_mul(3)),
+                ),
                 failure_window_secs: secs(s.failure_window_secs),
                 evictions_threshold: s.evictions_spike_threshold,
                 behavioral_grace_secs: secs(s.behavioral_grace_secs),
@@ -139,7 +140,8 @@ impl EngineConfig {
             report_weekday: s.report_weekday(),
             renotify: Duration::from_secs(s.renotify_secs),
             check_interval: Duration::from_secs(s.check_interval_secs),
-            flush_grace: ChronoDuration::seconds(grace),
+            // Events are stored within a second or so of arriving.
+            settle: ChronoDuration::minutes(2),
         }
     }
 }
@@ -186,7 +188,7 @@ impl Engine {
                         ReportSlot {
                             done: report::latest_due(
                                 cadence,
-                                now,
+                                now - cfg.settle,
                                 cfg.report_hour,
                                 cfg.report_weekday,
                             ),
@@ -242,7 +244,7 @@ impl Engine {
     }
 
     async fn check_traffic(&mut self, site: &str, params: traffic::Params, now: DateTime<Utc>) {
-        let hour = traffic::target_hour(now, self.cfg.flush_grace);
+        let hour = traffic::target_hour(now, self.cfg.settle);
         if self.traffic_done.get(site) == Some(&hour) {
             return;
         }
@@ -265,8 +267,12 @@ impl Engine {
     async fn send_due_reports(&mut self, now: DateTime<Utc>) {
         let keys: Vec<(String, Cadence)> = self.reports.keys().cloned().collect();
         for (site, cadence) in keys {
-            let due =
-                report::latest_due(cadence, now, self.cfg.report_hour, self.cfg.report_weekday);
+            let due = report::latest_due(
+                cadence,
+                now - self.cfg.settle,
+                self.cfg.report_hour,
+                self.cfg.report_weekday,
+            );
             let Some(slot) = self.reports.get(&(site.clone(), cadence)) else {
                 continue;
             };
@@ -384,7 +390,8 @@ pub fn spawn(
     deliverer: Deliverer,
     clock: Arc<dyn Clock>,
 ) -> AlertsHandle {
-    let notifier = Notifier::new(notifier::QUEUE_CAPACITY, Arc::clone(&state.alert_metrics));
+    let capacity = (cfg.sites.len() * 4).max(notifier::MIN_QUEUE_CAPACITY);
+    let notifier = Notifier::new(capacity, Arc::clone(&state.alert_metrics));
     let (closing, closing_rx) = watch::channel(false);
     let interval = cfg.check_interval;
     let mut engine = Engine::new(Arc::clone(state), cfg, clock, notifier.clone());
@@ -443,6 +450,7 @@ pub fn build_deliverer(
             max_attempts: settings.max_attempts,
             backoff_base: Duration::from_secs(1),
             backoff_cap: Duration::from_secs(30),
+            round_pause: Duration::from_secs(30),
         },
         clock,
         metrics,

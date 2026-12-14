@@ -100,7 +100,7 @@ impl Filter {
     /// event with no browser at all, which is not what "not Chrome" means to
     /// someone reading a report.
     fn predicate(&self) -> String {
-        let col = self.dimension.column_name();
+        let col = self.dimension.expression();
         match (self.value == UNKNOWN_VALUE, self.negated) {
             (true, false) => format!("{col} IS NULL"),
             (true, true) => format!("{col} IS NOT NULL"),
@@ -114,6 +114,11 @@ impl Filter {
         (self.value != UNKNOWN_VALUE).then_some(self.value.as_str())
     }
 
+    /// Whether this is about where a visit came from. See [`QueryScope::events`].
+    const fn by_source(&self) -> bool {
+        self.dimension.is_acquisition()
+    }
+
     /// Whether this dimension can be filtered on at all.
     ///
     /// Entry and exit pages are session-derived: they are computed by
@@ -124,6 +129,15 @@ impl Filter {
     pub const fn is_filterable(dimension: Dimension) -> bool {
         !matches!(dimension, Dimension::EntryPage | Dimension::ExitPage)
     }
+}
+
+/// How many days before a range a visit in it can have begun.
+pub const VISIT_REACH_DAYS: u32 = 1;
+
+/// `value` as a SQL expression that contains only hex digits of it, for the one
+/// place a filter value cannot be a bound parameter.
+fn text_literal(value: &str) -> String {
+    format!("decode(unhex('{}'))", hex::encode(value))
 }
 
 /// Parameters shared by every analytics query.
@@ -147,6 +161,12 @@ pub struct QueryScope {
     /// parenthesised subquery over just the files this scope can touch.
     /// See [`scoped::ColdReads`].
     source: String,
+    /// Give every event of a visit the visit's source. See [`QueryScope::attributed`].
+    attributed: bool,
+    /// Timestamps are rounded to the hour, so visits cannot be told apart.
+    rounded: bool,
+    /// How many days before `start` this scope's events may come from.
+    reach_days: u32,
     /// Whether the filters remove events before sessions are formed, rather than
     /// choosing which whole sessions to keep. See [`SEGMENT_CUTS_EVENTS`].
     cut_events: bool,
@@ -166,19 +186,139 @@ impl QueryScope {
             session_window: session_window.into(),
             filters: Vec::new(),
             source: EVENTS_ALL.to_string(),
+            attributed: false,
+            rounded: false,
+            reach_days: VISIT_REACH_DAYS,
             cut_events: false,
         }
     }
 
-    /// The relation to put after `FROM`: [`EVENTS_ALL`] unless the scope was
-    /// narrowed with [`QueryScope::with_source`].
+    /// The relation to put after `FROM`.
     ///
-    /// Interpolated into SQL, which is safe because the only way to set it is
-    /// `with_source`, whose callers get the text from
-    /// [`scoped_events_sql`](crate::storage::schema::scoped_events_sql) (file
-    /// names this crate built, quote-escaped) and never from request input.
-    pub fn events(&self) -> &str {
-        &self.source
+    /// When a report needs to know where visits came from, every event carries
+    /// the source and tags of its visit's first event that has any, all taken
+    /// from that one event, plus the `channel` they add up to.
+    ///
+    /// Interpolated into SQL: the source is this crate's own text (see
+    /// [`QueryScope::with_source`]), the site ID and dates are quoted, and filter
+    /// values are hex (see [`text_literal`]).
+    pub fn events(&self) -> std::borrow::Cow<'_, str> {
+        if !(self.attributed || self.filters.iter().any(Filter::by_source)) {
+            return self.source.as_str().into();
+        }
+        if self.hides_visit_source() {
+            let channel = breakdowns::channel_sql();
+            return format!("(SELECT *, {channel} AS channel FROM {})", self.source).into();
+        }
+        let rows = self.visit_rows();
+        let columns = Dimension::ACQUISITION_COLUMNS;
+        let (from, visit, ties) = if self.rounded {
+            // Events of one hour have the same timestamp, so something else has to
+            // decide between them, or the answer could change from run to run.
+            let ties = format!(", {}", columns.join(", "));
+            (rows, "visitor_id", ties)
+        } else {
+            let numbered = sessions::numbered(&rows, sessions::window(self));
+            (numbered, "visitor_id, session_id", String::new())
+        };
+        let replaced = columns
+            .iter()
+            .chain(&["channel"])
+            .map(|c| format!("FIRST_VALUE({c}) OVER visit AS {c}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "(SELECT * REPLACE ({replaced}) FROM {from}
+              WINDOW visit AS (PARTITION BY {visit} ORDER BY sourced DESC, timestamp{ties}))"
+        )
+        .into()
+    }
+
+    /// Whether the filters are a boundary that a visit's source may lie outside of.
+    ///
+    /// A filter that cuts events must not let anything show that was recorded on a
+    /// page outside it, and that can be where the visit's source was.
+    fn hides_visit_source(&self) -> bool {
+        self.cut_events && !self.filters.iter().all(Filter::by_source)
+    }
+
+    /// The events that decide where the visits in range came from, as recorded,
+    /// with their `channel` and whether they are `sourced`: say anything about it.
+    ///
+    /// Both are worked out here, before any sorting, so that a sort carries only
+    /// the columns a report asks for.
+    fn visit_rows(&self) -> String {
+        let rows = format!(
+            "(SELECT *, {} AS channel, COALESCE({}) IS NOT NULL AS sourced
+              FROM {} WHERE site_id = '{}'{})",
+            breakdowns::channel_sql(),
+            Dimension::ACQUISITION_COLUMNS.join(", "),
+            self.source,
+            self.site_id.replace('\'', "''"),
+            self.reach_clause(),
+        );
+        // A visit can only match `source == x` if one of its own events does, so
+        // the other visitors need not be sorted at all.
+        let candidates: Vec<String> = self
+            .filters
+            .iter()
+            .filter(|f| f.by_source() && !f.negated && f.value != UNKNOWN_VALUE)
+            .map(|f| {
+                let column = f.dimension.expression();
+                let value = text_literal(&f.value);
+                format!("visitor_id IN (SELECT visitor_id FROM {rows} WHERE {column} = {value})")
+            })
+            .collect();
+        if candidates.is_empty() {
+            rows
+        } else {
+            format!("(SELECT * FROM {rows} WHERE {})", candidates.join(" AND "))
+        }
+    }
+
+    /// Bounds on `timestamp` that hold every event a visit in range can need.
+    ///
+    /// A visit can begin before the range does, and so can its source. How far back
+    /// to look is fixed, because the hot table holds whatever has not been flushed
+    /// yet: without a bound, a report would change when it is.
+    fn reach_clause(&self) -> String {
+        let bounds = parse_bound(&self.start)
+            .and_then(|start| start.checked_sub_days(Days::new(u64::from(self.reach_days))))
+            .zip(parse_bound(&self.end));
+        bounds.map_or_else(String::new, |(from, to)| {
+            format!(" AND timestamp >= TIMESTAMP '{from}' AND timestamp < TIMESTAMP '{to}'")
+        })
+    }
+
+    /// The same scope with every event carrying its visit's source and campaign.
+    ///
+    /// The tracker knows where a visitor came from only on the page they land on,
+    /// so later events of the visit have no source of their own. Counted event by
+    /// event, most of every visit would show as unknown. Filtering on a source
+    /// implies this too. See [`QueryScope::events`].
+    #[must_use]
+    pub const fn attributed(mut self) -> Self {
+        self.attributed = true;
+        self
+    }
+
+    /// The same scope over timestamps rounded to the hour, where a visitor's whole
+    /// range is the nearest thing to a visit.
+    #[must_use]
+    pub const fn with_rounded_timestamps(mut self, rounded: bool) -> Self {
+        self.rounded = rounded;
+        self
+    }
+
+    /// The same scope for a query that reads `days` before its start.
+    #[must_use]
+    pub const fn with_reach(mut self, days: u32) -> Self {
+        self.reach_days = if days > VISIT_REACH_DAYS {
+            days
+        } else {
+            VISIT_REACH_DAYS
+        };
+        self
     }
 
     /// The same scope reading events from `source` instead of `events_all`.
@@ -333,7 +473,7 @@ mod tests {
 
     #[test]
     fn test_no_query_module_swallows_row_errors() {
-        // Regression (S-06): every row mapper ended in `.filter_map(Result::ok)`,
+        // Regression: every row mapper ended in `.filter_map(Result::ok)`,
         // so a row that failed to decode vanished and the endpoint answered 200
         // with a plausible, shorter report. `export.rs` is checked by its own
         // owner; this guards the modules that feed the dashboard.

@@ -47,6 +47,8 @@ pub fn is_valid_property_key(key: &str) -> bool {
         && key
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        // An empty part of a nested path is not a path.
+        && key.split('.').all(|part| !part.is_empty())
 }
 
 /// Query conversions for every custom event in range.
@@ -177,9 +179,7 @@ pub fn query_property_values(
     };
 
     // The event name is the last placeholder, after the scope's own, which
-    // include one per segment filter. It used to be bound after only site, start
-    // and end, so a request that named an event *and* a segment failed with a
-    // parameter-count error.
+    // include one per segment filter.
     let mut bound: Vec<&str> = scope.params();
     bound.extend(event_name);
     let rows: Vec<PropertyValue> = stmt
@@ -342,7 +342,7 @@ mod tests {
 
     #[test]
     fn test_a_flat_key_containing_a_dot_can_be_queried() {
-        // Regression (S-13): `.` was allowed in keys but became a nested JSON
+        // Regression: `.` was allowed in keys but became a nested JSON
         // path, so the flat key "a.b" that `/properties/keys` lists could never
         // be queried. A flat match now wins; the nested reading still works for
         // objects like {"user":{"tier":"gold"}}.
@@ -362,7 +362,7 @@ mod tests {
 
     #[test]
     fn test_one_malformed_props_value_does_not_fail_the_whole_report() {
-        // Regression (S-13): json_keys / json_extract_string raise on invalid
+        // Regression: json_keys / json_extract_string raise on invalid
         // JSON, so a single tampered row made both property endpoints 500 for
         // the entire range. Ingest validates props; this protects against a
         // store that was edited or restored from somewhere else.

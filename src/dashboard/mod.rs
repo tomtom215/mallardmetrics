@@ -10,19 +10,12 @@ use std::sync::OnceLock;
 struct Assets;
 
 /// The tracking script, compiled into the binary from its single source.
-///
-/// It used to exist twice — once under `tracking/` for documentation and once
-/// under the embedded asset directory — with nothing keeping the copies in
-/// step. Serving it from `include_str!` means there is one file, and CI fails
-/// if a second copy reappears.
 pub const TRACKING_SCRIPT: &str = include_str!("../../tracking/script.js");
 
 /// Cache policy for an asset requested at its versioned URL.
 ///
 /// The URL carries a hash of the whole bundle (see [`Bundle`]), so the bytes
-/// behind it can never change and the browser may keep them for good. A repeat
-/// visit then makes no request for them at all, where it used to make one
-/// conditional request per file (six of them) on every load.
+/// behind it can never change and a repeat visit makes no request for them.
 const IMMUTABLE_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 /// Cache policy for an asset requested at a bare path (`/app.js`).
 ///
@@ -325,20 +318,22 @@ mod tests {
         // Mixing a new app.js with a cached old format.js is a link error, so
         // every import has to carry the version too.
         let v = version();
-        let app = body_string(asset("app.js", None, HeaderMap::new()).await).await;
-        for name in ["preact.js", "htm.js", "format.js", "api.js"] {
-            assert!(
-                app.contains(&format!("'/{name}?v={v}'")),
-                "app.js must import {name} by its versioned URL"
-            );
-            assert!(
-                !app.contains(&format!("'/{name}'")),
-                "app.js still imports {name} unversioned"
-            );
+        let modules = ["app", "base", "chart", "reports", "tools", "view"];
+        for module in modules {
+            let file = format!("{module}.js");
+            let text = body_string(asset(&file, None, HeaderMap::new()).await).await;
+            let imports: Vec<&str> = text.lines().filter(|l| l.starts_with("import ")).collect();
+            assert!(!imports.is_empty(), "{file}");
+            for import in imports {
+                assert!(
+                    import.ends_with(&format!(".js?v={v}';")),
+                    "{file}: {import}"
+                );
+            }
         }
-        // API paths that merely resemble nothing in the bundle are untouched.
-        assert!(app.contains("/api/stats/main"));
-        assert!(!app.contains("/api/stats/main?v="));
+        // API paths are not files of the bundle, and are left alone.
+        let view = body_string(asset("view.js", None, HeaderMap::new()).await).await;
+        assert!(view.contains("/api/stats/main?${q}"));
     }
 
     #[tokio::test]
