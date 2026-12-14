@@ -53,7 +53,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 chrono = { version = "0.4.46", features = ["serde"] }
 uuid = { version = "1.29", features = ["v4"] }
 hex = "0.4.3"
-parking_lot = { version = "0.12.5", features = ["arc_lock", "send_guard"] }
+parking_lot = { version = "0.13.0", features = ["arc_lock", "send_guard"] }
 rust-embed = { version = "8.14", features = ["compression"] }
 mime_guess = "2.0.5"
 toml = "1.2.3"
