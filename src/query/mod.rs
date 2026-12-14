@@ -201,7 +201,7 @@ impl QueryScope {
     ///
     /// Interpolated into SQL: the source is this crate's own text (see
     /// [`QueryScope::with_source`]), the site ID and dates are quoted, and filter
-    /// values are hex (see [`text_literal`]).
+    /// values are hex (see `text_literal`).
     pub fn events(&self) -> std::borrow::Cow<'_, str> {
         if !(self.attributed || self.filters.iter().any(Filter::by_source)) {
             return self.source.as_str().into();

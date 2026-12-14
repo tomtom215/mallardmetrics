@@ -102,7 +102,7 @@ const TAG_ALIASES: &[(&str, Kind)] = &[
 ];
 
 /// Every spelling of a known source, lowercase, with its kind: its name, its hosts
-/// and the [`TAG_ALIASES`]. For building the channel expression.
+/// and the `TAG_ALIASES`. For building the channel expression.
 pub fn source_spellings() -> impl Iterator<Item = (String, Kind)> {
     let sources = SOURCES
         .iter()

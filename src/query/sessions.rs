@@ -209,7 +209,7 @@ fn all_of(filters: &[&Filter]) -> String {
     format!("({})", predicates.join(" AND "))
 }
 
-/// The parameters of [`per_session_cte`] and [`visits_cte`], in text order:
+/// The parameters of [`per_session_cte`] and `visits_cte`, in text order:
 /// filter values, those on events first, then site, start and end.
 ///
 /// When the filters cut events they sit in the `WHERE`, after the range.
