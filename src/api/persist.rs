@@ -1,12 +1,9 @@
 //! A list of records kept in memory and mirrored to one JSON file.
 //!
-//! Share links and saved segments use the persistence pattern of
-//! [`ApiKeyStore`](super::auth::ApiKeyStore) -- atomic, owner-only writes, stale
-//! temporary files removed at start-up, an unreadable file moved aside rather
-//! than overwritten -- so the pattern lives here once instead of being copied
-//! per store.
+//! API keys, share links and saved segments are stored this way: atomic,
+//! owner-only writes, and stale temporary files removed at start-up.
 //!
-//! Unlike the key store, a mutation is **persisted before it is published**:
+//! A mutation is **persisted before it is published**:
 //! the closure edits a copy of the list, the copy is written, and only then does
 //! it replace the live list. A failed write therefore leaves memory and disk
 //! exactly as they were, with nothing to roll back.
@@ -88,50 +85,48 @@ impl<T> JsonList<T> {
 }
 
 impl<T: Clone + Serialize + DeserializeOwned> JsonList<T> {
-    /// Load the records at `path`, or start empty.
+    /// Load the records at `path`. A missing file is an empty list.
     ///
-    /// A missing file is an empty list. A file that cannot be parsed is moved
-    /// aside (`<name>.json.corrupt-<unix time>`) and the list starts empty: the
-    /// next write would otherwise overwrite the only copy. For share links that
-    /// fails closed -- an unreadable store authorises nothing.
-    pub fn load(path: PathBuf, what: &str) -> Self {
+    /// A file that cannot be *parsed* is moved aside
+    /// (`<name>.json.corrupt-<unix time>`) and the list starts empty, which
+    /// authorises nothing. The next write would otherwise overwrite it.
+    ///
+    /// # Errors
+    ///
+    /// When the file exists but cannot be *read* (wrong owner, I/O error), or a
+    /// corrupt one cannot be moved aside. Starting empty would replace intact
+    /// records on the next write, so the caller must not start.
+    pub fn load(path: PathBuf) -> std::io::Result<Self> {
         remove_stale_temp_files(&path);
         restrict_to_owner(&path);
-        let items = match std::fs::read_to_string(&path) {
-            Ok(contents) => serde_json::from_str::<Vec<T>>(&contents).unwrap_or_else(|e| {
-                let aside =
-                    path.with_extension(format!("json.corrupt-{}", chrono::Utc::now().timestamp()));
-                match std::fs::rename(&path, &aside) {
-                    Ok(()) => tracing::error!(
+        let describe = |action: &str, e: &std::io::Error| {
+            std::io::Error::new(e.kind(), format!("cannot {action} {}: {e}", path.display()))
+        };
+        let items = match std::fs::read(&path) {
+            Ok(contents) => match serde_json::from_slice::<Vec<T>>(&contents) {
+                Ok(items) => items,
+                Err(parse_error) => {
+                    let aside = path
+                        .with_extension(format!("json.corrupt-{}", chrono::Utc::now().timestamp()));
+                    std::fs::rename(&path, &aside)
+                        .map_err(|e| describe("set aside corrupt", &e))?;
+                    tracing::error!(
                         path = %path.display(),
                         moved_to = %aside.display(),
-                        error = %e,
-                        "Failed to parse {what}; moved it aside and starting empty"
-                    ),
-                    Err(rename_error) => tracing::error!(
-                        path = %path.display(),
-                        error = %e,
-                        rename_error = %rename_error,
-                        "Failed to parse {what} and could not move it aside; starting empty"
-                    ),
+                        error = %parse_error,
+                        "A store file is corrupt; moved it aside and started with an empty one"
+                    );
+                    Vec::new()
                 }
-                Vec::new()
-            }),
+            },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => {
-                tracing::warn!(
-                    path = %path.display(),
-                    error = %e,
-                    "Could not read {what}; starting empty"
-                );
-                Vec::new()
-            }
+            Err(e) => return Err(describe("read", &e)),
         };
-        Self {
+        Ok(Self {
             items: Arc::new(Mutex::new(items)),
             path: Some(Arc::new(path)),
             writer: Arc::new(Mutex::new(())),
-        }
+        })
     }
 
     /// A copy of every record.
@@ -204,13 +199,13 @@ mod tests {
     fn test_update_persists_and_reloads() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rows.json");
-        let list = JsonList::<Row>::load(path.clone(), "rows.json");
+        let list = JsonList::<Row>::load(path.clone()).unwrap();
         list.update(|v| {
             v.push(Row { id: 7 });
             Ok::<_, TestError>(())
         })
         .unwrap();
-        let again = JsonList::<Row>::load(path, "rows.json");
+        let again = JsonList::<Row>::load(path).unwrap();
         assert_eq!(again.snapshot(), vec![Row { id: 7 }]);
     }
 
@@ -220,7 +215,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rows.json");
-        let list = JsonList::<Row>::load(path.clone(), "rows.json");
+        let list = JsonList::<Row>::load(path.clone()).unwrap();
         list.update(|v| {
             v.push(Row { id: 1 });
             Ok::<_, TestError>(())
@@ -235,7 +230,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rows.json");
         std::fs::write(&path, b"{ this is not json").unwrap();
-        let list = JsonList::<Row>::load(path.clone(), "rows.json");
+        let list = JsonList::<Row>::load(path.clone()).unwrap();
         assert!(list.snapshot().is_empty());
         assert!(!path.exists(), "the corrupt file must be moved away");
         let aside: Vec<_> = std::fs::read_dir(dir.path())
@@ -256,7 +251,7 @@ mod tests {
         let path = dir.path().join("rows.json");
         let stale = dir.path().join("rows.tmp.99999.0");
         std::fs::write(&stale, b"left by a crash").unwrap();
-        let _ = JsonList::<Row>::load(path, "rows.json");
+        let _ = JsonList::<Row>::load(path).unwrap();
         assert!(!stale.exists());
     }
 
@@ -273,11 +268,9 @@ mod tests {
 
     #[test]
     fn test_failed_write_leaves_the_list_unchanged() {
-        // A path below a regular file cannot be created, so the write fails.
-        let dir = tempfile::tempdir().unwrap();
-        let blocker = dir.path().join("blocker");
-        std::fs::write(&blocker, b"x").unwrap();
-        let list = JsonList::<Row>::load(blocker.join("rows.json"), "rows.json");
+        let (_guard, list) = crate::test_support::then_unwritable(|dir| {
+            JsonList::<Row>::load(dir.join("rows.json")).unwrap()
+        });
         let result = list.update(|v| {
             v.push(Row { id: 1 });
             Ok::<_, TestError>(())
@@ -287,5 +280,20 @@ mod tests {
             list.snapshot().is_empty(),
             "a record that could not be stored must not be live"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_a_file_that_cannot_be_read_is_an_error_and_is_left_alone() {
+        // A directory in the file's place fails to read whoever runs the tests
+        // (root ignores file modes).
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rows.json");
+        std::fs::create_dir(&path).unwrap();
+        let Err(error) = JsonList::<Row>::load(path.clone()) else {
+            panic!("an unreadable store must not start empty");
+        };
+        assert!(error.to_string().contains("rows.json"), "{error}");
+        assert!(path.is_dir());
     }
 }

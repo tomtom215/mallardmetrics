@@ -40,7 +40,6 @@ function page(opts) {
     pushState(_s, _t, to) { url = new URL(to, url); sync(); },
     replaceState(_s, _t, to) { url = new URL(to, url); sync(); },
   };
-  class FakeBlob { constructor(parts) { this.text = parts.join(''); } }
   const tag = (attrs, src) => ({ getAttribute: (n) => (n in attrs ? attrs[n] : null), src });
   const mainTag = tag(mainAttrs, 'https://stats.test/mallard.js');
   const extrasTag = tag(extrasAttrs || {}, 'https://stats.test/mallard-extras.js');
@@ -68,7 +67,6 @@ function page(opts) {
   const win = {
     location, history, document: doc,
     navigator: {
-      sendBeacon(endpoint, blob) { endpoints.push(endpoint); sent.push(JSON.parse(blob.text)); return true; },
       doNotTrack: opts.dnt ? '1' : null,
     },
     innerWidth: 1280,
@@ -84,9 +82,10 @@ function page(opts) {
   win.window = win;
   Object.defineProperty(doc, 'cookie', { get: () => '', set() { writes.push('cookie'); throw new Error('cookie write'); } });
   const ctx = vm.createContext({
-    window: win, document: doc, navigator: win.navigator, URL, Blob: FakeBlob, JSON, RegExp,
+    window: win, document: doc, navigator: win.navigator, URL, JSON, RegExp,
     Math, String, Date: { now: () => clock }, Error, SyntaxError,
-    XMLHttpRequest: function () { throw new Error('XHR not expected'); },
+    Request: class { get keepalive() { return false; } },
+    fetch(endpoint, init) { endpoints.push(endpoint); sent.push(JSON.parse(init.body)); return Promise.resolve({ status: 202 }); },
     setTimeout(fn, ms) { timers.push({ fn, due: clock + ms }); return timers.length; },
   });
   if (!opts.noMain) vm.runInContext(mainSource, ctx);
@@ -280,7 +279,9 @@ test('SPA: replaceState to the same page, or a bare fragment, is not a navigatio
   p.win.history.replaceState(null, '', '/');
   p.win.history.pushState(null, '', '/#section');
   assert.strictEqual(p.extra().length, 0);
-  p.win.history.replaceState(null, '', '/?tab=2'); // main counts a query change; so do we
+  p.win.history.replaceState(null, '', '/?tab=2');
+  assert.strictEqual(p.extra().length, 0, 'a query edit is not a new page');
+  p.win.history.pushState(null, '', '/?tab=3');
   assert.strictEqual(p.extra().length, 1);
 });
 

@@ -1,99 +1,26 @@
-#!/usr/bin/env node
-//
-// Catch `this.someMethod()` calls in the dashboard that no class defines.
-//
-// The dashboard has no build step and no test harness, so nothing else notices:
-// `node --check` validates syntax and says nothing about whether a method
-// exists, and the failure only appears when a user clicks the thing. A filter
-// button calling `this.load()` when the method is named `refresh()` shipped
-// exactly this way.
-//
-// Deliberately simple: it collects every method name defined anywhere in the
-// file and checks every `this.NAME(` call site against that set plus Preact's
-// own members. Cross-class calls would be a false negative; a typo — the case
-// that actually happens — is caught.
-
-import { readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+// The dashboard modules that touch neither the DOM nor Preact: what is asked, what
+// a failure means, and what the reader is told.
 import assert from 'node:assert/strict';
+import { registerHooks } from 'node:module';
+import { test } from 'node:test';
 
-const FILE = process.argv[2] ?? 'src/dashboard/assets/app.js';
-const source = readFileSync(FILE, 'utf8');
+// The browser resolves '/format.js' against the server; here it is a file.
+const assets = new URL('../../src/dashboard/assets/', import.meta.url);
+registerHooks({
+  resolve: (specifier, context, next) =>
+    specifier.startsWith('/') && specifier.endsWith('.js')
+      ? next(new URL(`.${specifier}`, assets).href, context)
+      : next(specifier, context),
+  load(url, context, next) {
+    return next(url, url.startsWith(assets.href) ? { ...context, format: 'module' } : context);
+  },
+});
+const F = await import('/format.js');
+const A = await import('/api.js');
+const SH = await import('/share.js');
+const V = await import('/view.js');
 
-// Members Preact's Component provides, plus fields assigned in constructors.
-const INHERITED = new Set([
-  'setState',
-  'forceUpdate',
-  'render',
-  'props',
-  'state',
-  'context',
-  'base',
-  'componentDidMount',
-  'componentWillUnmount',
-  'componentDidUpdate',
-  'shouldComponentUpdate',
-  'componentDidCatch',
-]);
-
-// `  name(args) {` or `  async name(args) {` at a class-body indent.
-const defined = new Set(
-  [...source.matchAll(/^\s{2}(?:async\s+)?([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*\{/gm)].map(
-    (m) => m[1],
-  ),
-);
-
-// Fields assigned as `this.name = ...`, which are callable if they hold a function.
-for (const m of source.matchAll(/\bthis\.([A-Za-z_$][\w$]*)\s*=/g)) {
-  defined.add(m[1]);
-}
-
-const missing = new Map();
-for (const m of source.matchAll(/\bthis\.([A-Za-z_$][\w$]*)\s*\(/g)) {
-  const name = m[1];
-  if (defined.has(name) || INHERITED.has(name)) continue;
-  const line = source.slice(0, m.index).split('\n').length;
-  if (!missing.has(name)) missing.set(name, line);
-}
-
-let failed = false;
-for (const [name, line] of missing) {
-  console.error(`${FILE}:${line}: this.${name}() is called but never defined`);
-  failed = true;
-}
-if (!failed) console.log(`${FILE}: every this.<method>() call resolves`);
-
-// ── Imports between the dashboard's own modules ────────────────────────────
-//
-// `import { x } from '/format.js'` where format.js has no `x` is a link error:
-// the browser refuses to run app.js at all, and nothing but a browser notices.
-const dir = dirname(resolve(FILE));
-const modules = {};
-for (const name of ['format', 'api', 'share']) {
-  modules[name] = await import(pathToFileURL(resolve(dir, `${name}.js`)).href);
-}
-for (const m of source.matchAll(/import\s*\{([^}]*)\}\s*from\s*'\/(format|api|share)\.js'/g)) {
-  for (const raw of m[1].split(',')) {
-    const imported = raw.trim().split(/\s+as\s+/)[0];
-    if (imported && !(imported in modules[m[2]])) {
-      console.error(`${FILE}: imports ${imported} from /${m[2]}.js, which does not export it`);
-      failed = true;
-    }
-  }
-}
-
-// ── Pure helpers ───────────────────────────────────────────────────────────
-//
-// format.js and api.js touch neither the DOM nor Preact, so the rules that
-// decide what a user is told are asserted here instead of eyeballed.
-const F = modules.format;
-const A = modules.api;
-const SH = modules.share;
-const checks = [];
-const check = (name, fn) => checks.push([name, fn]);
-
-check('numbers never render undefined, NaN or null', () => {
+test('numbers never render undefined, NaN or null', () => {
   for (const bad of [undefined, null, NaN, Infinity, 'x']) {
     assert.equal(F.num(bad), F.DASH);
     assert.equal(F.compact(bad), F.DASH);
@@ -108,13 +35,13 @@ check('numbers never render undefined, NaN or null', () => {
   assert.equal(F.duration(42), '42s');
 });
 
-check('very large numbers are compacted for cards, full elsewhere', () => {
+test('very large numbers are compacted for cards, full elsewhere', () => {
   assert.equal(F.compact(999999), F.num(999999));
   assert.match(F.compact(1500000), /1\.5\s?M/i);
   assert.match(F.tick(25000), /25\s?K/i);
 });
 
-check('dates parse strictly and format in UTC', () => {
+test('dates parse strictly and format in UTC', () => {
   assert.equal(F.parseDate('2026-02-31'), null);
   assert.equal(F.parseDate('garbage'), null);
   assert.equal(F.fmtDate('2026-10-03'), F.fmtDate('2026-10-03T00:00:00'));
@@ -126,7 +53,7 @@ check('dates parse strictly and format in UTC', () => {
   assert.equal(F.shiftDay('2026-03-01', 1), '2026-02-28');
 });
 
-check('range presets are inclusive UTC dates', () => {
+test('range presets are inclusive UTC dates', () => {
   const now = new Date('2026-10-20T03:00:00Z');
   assert.deepEqual(F.rangePreset('yesterday', now), { start: '2026-10-19', end: '2026-10-19' });
   assert.deepEqual(F.rangePreset('this-month', now), { start: '2026-10-01', end: '2026-10-20' });
@@ -134,7 +61,7 @@ check('range presets are inclusive UTC dates', () => {
   assert.deepEqual(F.rangePreset('last-month', new Date('2026-01-05T00:00:00Z')), { start: '2025-12-01', end: '2025-12-31' });
 });
 
-check('custom range validation explains each rejection', () => {
+test('custom range validation explains each rejection', () => {
   const today = '2026-10-20';
   assert.equal(F.validateRange('2026-10-01', '2026-10-20', today), null);
   assert.match(F.validateRange('', '2026-10-20', today), /both/);
@@ -145,7 +72,7 @@ check('custom range validation explains each rejection', () => {
   assert.match(F.validateRange('2026-13-01', '2026-10-20', today), /YYYY-MM-DD/);
 });
 
-check('filters round-trip and hostile input is dropped', () => {
+test('filters round-trip and hostile input is dropped', () => {
   const allowed = new Set(['browsers', 'countries', 'utm-campaigns']);
   const filters = [
     { dimension: 'browsers', negated: false, value: 'Chrome' },
@@ -157,7 +84,7 @@ check('filters round-trip and hostile input is dropped', () => {
   assert.equal(F.parseFilters('countries==' + 'x'.repeat(513), allowed).length, 0);
 });
 
-check('URL state round-trips, defaults are omitted, junk is ignored', () => {
+test('URL state round-trips, defaults are omitted, junk is ignored', () => {
   const allowed = new Set(['browsers']);
   const view = { siteId: 'a.example', period: '7d', startDate: '', endDate: '', compare: 'previous_period', filters: [{ dimension: 'browsers', negated: false, value: 'Chrome' }] };
   const qs = F.writeViewState(view);
@@ -170,7 +97,7 @@ check('URL state round-trips, defaults are omitted, junk is ignored', () => {
   assert.deepEqual(F.readViewState('start=2026-09-30&end=2026-09-01', allowed), {});
 });
 
-check('periods match the server: Nd is N days including today', () => {
+test('periods match the server: Nd is N days including today', () => {
   const now = new Date(Date.UTC(2026, 9, 21, 15, 30));
   assert.deepEqual(F.periodRange('day', now), { start: '2026-10-21', end: '2026-10-21' });
   assert.deepEqual(F.periodRange('7d', now), { start: '2026-10-15', end: '2026-10-21' });
@@ -185,7 +112,7 @@ check('periods match the server: Nd is N days including today', () => {
   }
 });
 
-check('retention cells are never a false zero', () => {
+test('retention cells are never a false zero', () => {
   const row = { complete_weeks: 2, retention_rates: [1, 0.4, 0, 0] };
   assert.equal(F.retentionCellState(row, 0, true), 'value');
   assert.equal(F.retentionCellState(row, 1, true), 'value');
@@ -198,7 +125,7 @@ check('retention cells are never a false zero', () => {
   assert.equal(F.retentionCellState({}, 3, true), 'value', 'a server that sends no complete_weeks is trusted');
 });
 
-check('chart axes use whole, de-duplicated ticks', () => {
+test('chart axes use whole, de-duplicated ticks', () => {
   assert.equal(F.niceMax(0), 1);
   assert.equal(F.niceMax(47), 50);
   assert.equal(F.niceMax(1234), 2000);
@@ -210,7 +137,7 @@ check('chart axes use whole, de-duplicated ticks', () => {
   }
 });
 
-check('failure messages are sentences, never raw bodies', () => {
+test('failure messages are sentences, never raw bodies', () => {
   assert.equal(A.describeFailure(429, null), 'The server is busy. Try again in a moment.');
   assert.match(A.describeFailure(502, null), /HTTP 502/);
   assert.equal(A.describeFailure(400, { error: 'bad period' }), 'bad period');
@@ -223,7 +150,7 @@ check('failure messages are sentences, never raw bodies', () => {
   assert.ok(A.backoffMs(0, 3, () => 0) >= 3000, 'Retry-After is honoured');
 });
 
-check('the client retries 429, caps concurrency and classifies results', async () => {
+test('the client retries 429, caps concurrency and classifies results', async () => {
   const res = (status, body, headers = {}) => ({
     status, ok: status < 400, headers: { get: (k) => headers[k.toLowerCase()] ?? null },
     json: async () => { if (body === undefined) throw new Error('no json'); return body; },
@@ -311,7 +238,7 @@ check('the client retries 429, caps concurrency and classifies results', async (
 // viewer may not have. (The server enforces both again; this is the first line.)
 const TOKEN = `ms_${'ab12'.repeat(16)}`;
 
-check('a share token is read only from a well-formed fragment', () => {
+test('a share token is read only from a well-formed fragment', () => {
   assert.equal(SH.readShareToken(`#share=${TOKEN}`), TOKEN);
   assert.equal(SH.readShareToken(`share=${TOKEN}`), TOKEN);
   assert.equal(SH.readShareToken(`#x=1&share=${TOKEN}`), TOKEN);
@@ -327,7 +254,7 @@ check('a share token is read only from a well-formed fragment', () => {
   assert.equal(SH.shareLink('https://a.example', TOKEN), `https://a.example/#share=${TOKEN}`);
 });
 
-check('a shared view may fetch only read-only reports, never exports or admin routes', () => {
+test('a shared view may fetch only read-only reports, never exports or admin routes', () => {
   assert.equal(SH.sharedUrl('/api/stats/main?site_id=a&period=7d'), '/api/shared/stats/main?site_id=a&period=7d');
   assert.equal(SH.sharedUrl('/api/stats/breakdown/pages?site_id=a'), '/api/shared/stats/breakdown/pages?site_id=a');
   assert.equal(SH.sharedUrl('/api/shared/session'), '/api/shared/session');
@@ -337,7 +264,7 @@ check('a shared view may fetch only read-only reports, never exports or admin ro
   }
 });
 
-check('the share fetch sends the token as a header only, with no cookies and no referrer', async () => {
+test('the share fetch sends the token as a header only, with no cookies and no referrer', async () => {
   const seen = [];
   const f = SH.makeShareFetch(TOKEN, async (url, options) => { seen.push([url, options]); return { ok: true }; });
   await f('/api/stats/main?site_id=a');
@@ -356,7 +283,7 @@ check('the share fetch sends the token as a header only, with no cookies and no 
   assert.equal(seen[1][1].headers.Accept, 'application/json');
 });
 
-check('a shared view that the server refuses is reported as an ended link, not a fault', async () => {
+test('a shared view that the server refuses is reported as an ended link, not a fault', async () => {
   const res = (status, body) => ({ status, ok: status < 400, headers: { get: () => null }, json: async () => body });
   const api = new A.Api({ fetchImpl: SH.makeShareFetch(TOKEN, async () => res(401, { code: 'share_link_invalid', error: 'This share link is invalid, has expired, or was revoked.' })) });
   assert.equal((await api.get('/api/shared/session')).kind, 'unauthorized');
@@ -367,7 +294,7 @@ check('a shared view that the server refuses is reported as an ended link, not a
   assert.equal(A.errorCode({ code: 'share_link_invalid' }), 'share_link_invalid');
 });
 
-check('an unauthorized response body is drained, so the request finishes', async () => {
+test('an unauthorized response body is drained, so the request finishes', async () => {
   // An unread body keeps the request open in the browser, so the page never
   // reaches network idle. Found when a revoked share link's page would not settle.
   let drained = false;
@@ -376,7 +303,7 @@ check('an unauthorized response body is drained, so the request finishes', async
   assert.equal(drained, true);
 });
 
-check('link expiry choices map to the API', () => {
+test('link expiry choices map to the API', () => {
   assert.equal(SH.expiryDays('7'), 7);
   assert.equal(SH.expiryDays('365'), 365);
   assert.equal(SH.expiryDays('never'), null);
@@ -387,14 +314,85 @@ check('link expiry choices map to the API', () => {
   assert.equal(SH.linkStatusLabel('whatever'), 'Unknown');
 });
 
-for (const [name, fn] of checks) {
-  try {
-    await fn();
-    console.log(`ok: ${name}`);
-  } catch (e) {
-    failed = true;
-    console.error(`FAIL: ${name}\n  ${String(e.message).split('\n').join('\n  ')}`);
+test('any value survives the trip through a filter', () => {
+  const allowed = V.FILTERABLE_SLUGS;
+  for (const value of ['/a;b', '/p!=q', '/x;countries==US', '/caf%C3%A9', '/100%25', '100%', 'a=b!']) {
+    const filters = [{ dimension: 'pages', value, negated: false }];
+    assert.deepEqual(F.parseFilters(F.serializeFilters(filters), allowed), filters, value);
   }
-}
+  // Links and segments from before values were escaped.
+  assert.equal(F.parseFilters('pages==/caf%C3%A9', allowed)[0].value, '/caf%C3%A9');
+});
 
-process.exit(failed ? 1 : 0);
+test('a link opens the view it was copied from, whatever this browser prefers', () => {
+  const prefs = { period: '7d', compare: 'year_over_year' };
+  const copied = F.writeViewState({ siteId: 'a.com', period: '30d', compare: 'none', filters: [] });
+  const opened = V.openingView(F.readViewState(copied, V.FILTERABLE_SLUGS), prefs);
+  assert.equal(opened.period, '30d');
+  assert.equal(opened.compare, 'none');
+  const bare = V.openingView(F.readViewState('', V.FILTERABLE_SLUGS), prefs);
+  assert.equal(bare.period, '7d');
+});
+
+test('an answer overtaken by a later question is recognised', () => {
+  const latest = new V.Latest();
+  const first = latest.begin('flow');
+  const other = latest.begin('funnel');
+  const second = latest.begin('flow');
+  assert.equal(first(), false);
+  assert.equal(second(), true);
+  assert.equal(other(), true);
+  latest.reset();
+  assert.equal(second(), false);
+  assert.equal(latest.begin('flow')(), true);
+});
+
+test('a report keeps the question it answered', () => {
+  const view = { funnelSteps: 'page:/, event:buy', flowPage: '/a', flowDirection: 'backward' };
+  const asked = V.questionOf('funnel', view);
+  view.funnelSteps = 'page:/other';
+  assert.deepEqual(asked, { steps: ['page:/', 'event:buy'] });
+  assert.deepEqual(V.questionOf('flow', view), { page: '/a', direction: 'backward' });
+});
+
+test('values are named for a reader, and filtered by what is stored', () => {
+  assert.equal(V.valueLabel('sources', '(unknown)'), 'Direct / none');
+  assert.equal(V.valueLabel('utm-sources', null), '(none)');
+  assert.equal(V.valueLabel('browsers', null), '(unknown)');
+  assert.equal(V.valueLabel('countries', 'DE'), 'Germany');
+  assert.equal(V.valueLabel('pages', 'DE'), 'DE');
+});
+
+test('the future is not drawn as a fall to zero', () => {
+  const now = new Date('2026-12-14T09:30:00Z');
+  const hours = Array.from({ length: 24 }, (_, h) => ({ date: `2026-12-14 ${String(h).padStart(2, '0')}:00` }));
+  assert.equal(F.untilNow(hours, now).length, 10);
+  const days = [{ date: '2026-12-13' }, { date: '2026-12-14' }, { date: '2026-12-15' }];
+  assert.equal(F.untilNow(days, now).length, 2);
+  assert.equal(F.stepDays([{ date: '2026-12-07' }, { date: '2026-12-14' }]), 7);
+  assert.equal(F.stepDays(hours), 0);
+  // The week of the 14th runs to the 20th, whatever day it is in between.
+  const weeks = [{ date: '2026-12-07' }, { date: '2026-12-14' }];
+  assert.equal(F.lastIsPartial(weeks, new Date('2026-12-20T23:59:00Z')), true);
+  assert.equal(F.lastIsPartial(weeks, new Date('2026-12-21T00:00:00Z')), false);
+  assert.equal(F.lastIsPartial(hours.slice(0, 10), now), true);
+  assert.equal(F.lastIsPartial(hours.slice(0, 9), now), false);
+});
+
+test('every module imports only what its neighbours export', async () => {
+  // base.js and the rest need a browser; their links are checked by reading.
+  const { readFileSync, readdirSync } = await import('node:fs');
+  const read = (name) => readFileSync(new URL(name, assets), 'utf8');
+  const names = readdirSync(assets).filter((n) => n.endsWith('.js') && n !== 'theme.js');
+  const exported = Object.fromEntries(names.map((n) => [n, new Set([
+    ...[...read(n).matchAll(/^export (?:async )?(?:function|class|const) (\w+)/gm)].map((m) => m[1]),
+    ...[...read(n).matchAll(/export *\{([^}]*)\}/g)].flatMap((m) => m[1].split(',').map((x) => x.trim().split(' as ').pop())),
+  ])]));
+  for (const n of names) {
+    for (const [, list, from] of read(n).matchAll(/^import \{([^}]*)\} from '\/([\w.]+)'/gm)) {
+      for (const name of list.split(',').map((x) => x.trim().split(' as ')[0]).filter(Boolean)) {
+        assert.ok(exported[from].has(name), `${n} imports ${name} from ${from}`);
+      }
+    }
+  }
+});

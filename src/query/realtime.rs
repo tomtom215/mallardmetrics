@@ -1,5 +1,5 @@
-use super::Filter;
-use chrono::{NaiveDateTime, Utc};
+use super::QueryScope;
+use chrono::NaiveDateTime;
 use duckdb::Connection;
 use serde::{Deserialize, Serialize};
 
@@ -30,162 +30,92 @@ pub struct RealtimeEntry {
 /// How many rows each realtime list holds.
 const TOP_N: usize = 10;
 
-/// The site, window and segment every realtime sub-query shares.
+/// A [`QueryScope`] seen through the realtime window.
 ///
-/// Deliberately not a [`QueryScope`](super::QueryScope): that type's upper
-/// bound is exclusive, which is right for a report over whole days but wrong
-/// here. "Right now" ends at this instant, and an event stamped exactly `until`
-/// belongs inside the window — the per-minute series generates a bucket for
-/// that minute, so excluding the event would leave the series disagreeing with
-/// the totals beside it. The segment predicates are borrowed from `QueryScope`
-/// unchanged, so a filter means the same thing on every endpoint.
-struct RealtimeScope {
-    site_id: String,
+/// `QueryScope`'s upper bound is exclusive, which is right for a report over
+/// whole days but wrong here. "Right now" ends at this instant, and an event
+/// stamped exactly `until` belongs inside the window: the per-minute series has a
+/// bucket for that minute, so excluding the event would leave the series
+/// disagreeing with the totals beside it. Everything else, the segment above all,
+/// means here what it means in every other report.
+struct Window {
+    scope: QueryScope,
     since: NaiveDateTime,
     until: NaiveDateTime,
-    filters: super::QueryScope,
 }
 
-impl RealtimeScope {
-    fn new(
-        site_id: &str,
-        since: NaiveDateTime,
-        until: NaiveDateTime,
-        filters: &[Filter],
-        source: &str,
-    ) -> Self {
-        Self {
-            site_id: site_id.to_string(),
-            since,
-            until,
-            // Only the filter half of this scope is ever read; the dates and
-            // session window on it are unused.
-            filters: super::QueryScope::new(site_id, "", "", "30 minutes")
-                .with_filters(filters.to_vec())
-                .with_source(source.to_string()),
-        }
-    }
-
+impl Window {
     /// The relation events are read from; see [`QueryScope::events`].
-    fn events(&self) -> &str {
-        self.filters.events()
+    fn events(&self) -> std::borrow::Cow<'_, str> {
+        self.scope.events()
     }
 
     /// `site_id = ? AND timestamp BETWEEN ? AND ?`, plus the segment.
     fn where_clause(&self) -> String {
         format!(
             "site_id = ? AND timestamp >= ? AND timestamp <= ?{}",
-            self.filters.filter_clause()
+            self.scope.filter_clause()
         )
     }
 
     /// Bound values in the order [`Self::where_clause`] spells them.
     fn params(&self) -> Vec<String> {
         let mut out = vec![
-            self.site_id.clone(),
+            self.scope.site_id.clone(),
             self.since.to_string(),
             self.until.to_string(),
         ];
-        out.extend(self.filters.filter_params().map(str::to_string));
+        out.extend(self.scope.filter_params().map(str::to_string));
         out
     }
 }
 
-/// Query current activity for a site.
+/// The window to use when timestamps are rounded down to the hour: since the hour
+/// began. Anything shorter would miss every event for most of the hour.
+pub fn rounded_window_minutes(now: NaiveDateTime) -> u32 {
+    use chrono::Timelike;
+    now.minute() + 1
+}
+
+/// `scope` over the days a window of `window_minutes` ending at `now` touches.
 ///
-/// "Right now" is the last `window_minutes`, ending at the current UTC instant.
+/// Those are the files [`ColdReads::scope`](super::scoped::ColdReads::scope) then
+/// reads. The window crosses midnight for the first minutes of every UTC day.
+#[must_use]
+pub fn window_scope(mut scope: QueryScope, window_minutes: u32, now: NaiveDateTime) -> QueryScope {
+    let day = |t: NaiveDateTime| t.date().to_string();
+    scope.start = day(now - minutes(window_minutes));
+    scope.end = day(now + chrono::Duration::days(1));
+    scope
+}
+
+fn minutes(window_minutes: u32) -> chrono::Duration {
+    chrono::Duration::minutes(i64::from(window_minutes.max(1)))
+}
+
+/// Current activity in `scope`, which must come from [`window_scope`]: the last
+/// `window_minutes`, ending at `now`.
+///
+/// `now` is a parameter rather than SQL's `NOW()`, whose type needs DuckDB's ICU
+/// extension to subtract from and follows the host's time zone, while timestamps
+/// are stored in UTC. One instant also keeps the four statements consistent with
+/// each other.
 ///
 /// # Errors
 ///
-/// Returns an error if the query fails.
+/// Returns an error if a query fails.
 pub fn query_realtime(
     conn: &Connection,
-    site_id: &str,
-    window_minutes: u32,
-    filters: &[Filter],
-) -> Result<RealtimeSnapshot, duckdb::Error> {
-    query_realtime_at(
-        conn,
-        site_id,
-        window_minutes,
-        filters,
-        Utc::now().naive_utc(),
-    )
-}
-
-/// [`query_realtime`] with the end of the window supplied explicitly.
-///
-/// The window end is a bound parameter rather than SQL's `NOW()` for two
-/// reasons. `NOW()` returns `TIMESTAMP WITH TIME ZONE`, and subtracting an
-/// `INTERVAL` from that type is implemented by DuckDB's ICU extension — which
-/// this build does not load, so every realtime query failed at bind time.
-/// Casting it back would not fix the second problem: the cast uses the session
-/// time zone, which follows the *host's* locale, while ingestion timestamps are
-/// naive UTC. On any server not set to UTC the window would silently slide by
-/// the UTC offset.
-///
-/// Computing the instant once in Rust also keeps the four sub-queries
-/// consistent with each other; separate `NOW()` calls could straddle a minute
-/// boundary and report a per-minute series that disagreed with the totals.
-///
-/// # Errors
-///
-/// Returns an error if the query fails.
-pub fn query_realtime_at(
-    conn: &Connection,
-    site_id: &str,
-    window_minutes: u32,
-    filters: &[Filter],
-    now: NaiveDateTime,
-) -> Result<RealtimeSnapshot, duckdb::Error> {
-    query_realtime_from(
-        conn,
-        super::EVENTS_ALL,
-        site_id,
-        window_minutes,
-        filters,
-        now,
-    )
-}
-
-/// The days of the cold tier a realtime window ending at `now` can read.
-///
-/// The window crosses midnight for the first minutes of every UTC day, so it is
-/// the day of `since` through the day of `now`, not just today.
-pub fn window_days(
+    scope: QueryScope,
     window_minutes: u32,
     now: NaiveDateTime,
-) -> (chrono::NaiveDate, chrono::NaiveDate) {
-    let since = now - chrono::Duration::minutes(i64::from(window_minutes.max(1)));
-    (since.date(), now.date())
-}
-
-/// [`query_realtime_at`] reading events from `source` instead of `events_all`.
-///
-/// `source` is a relation such as the one
-/// [`ColdReads::source`](super::scoped::ColdReads::source) builds for
-/// [`window_days`]; it must contain every event of the site in the window.
-///
-/// # Errors
-///
-/// Returns an error if the query fails.
-pub fn query_realtime_from(
-    conn: &Connection,
-    source: &str,
-    site_id: &str,
-    window_minutes: u32,
-    filters: &[Filter],
-    now: NaiveDateTime,
 ) -> Result<RealtimeSnapshot, duckdb::Error> {
-    let window = window_minutes.max(1);
-    let since = now - chrono::Duration::minutes(i64::from(window));
-
-    // The realtime window is its own range, so it does not reuse a request's
-    // `QueryScope` dates — but it does reuse the segment, so that clicking a
-    // breakdown row narrows "right now" the same way it narrows every other
-    // panel. Without this the endpoint quietly ignored `filters` while the API
-    // documentation promised every stats endpoint honoured them.
-    let scope = RealtimeScope::new(site_id, since, now, filters, source);
+    let since = now - minutes(window_minutes);
+    let mut scope = Window {
+        scope,
+        since,
+        until: now,
+    };
 
     let events = scope.events();
     let sql = format!(
@@ -203,13 +133,14 @@ pub fn query_realtime_from(
     drop(stmt);
 
     let top_pages = query_top(conn, &scope, "pathname")?;
-    let top_sources = query_top(conn, &scope, "referrer_source")?;
     let per_minute = query_per_minute(conn, &scope, since, now)?;
+    scope.scope = scope.scope.attributed();
+    let top_sources = query_top(conn, &scope, "referrer_source")?;
 
     Ok(RealtimeSnapshot {
         current_visitors,
         pageviews,
-        window_minutes: window,
+        window_minutes: window_minutes.max(1),
         top_pages,
         top_sources,
         per_minute,
@@ -221,7 +152,7 @@ pub fn query_realtime_from(
 /// `column` is a fixed identifier chosen by the caller, never request input.
 fn query_top(
     conn: &Connection,
-    scope: &RealtimeScope,
+    scope: &Window,
     column: &str,
 ) -> Result<Vec<RealtimeEntry>, duckdb::Error> {
     let where_clause = scope.where_clause();
@@ -249,7 +180,7 @@ fn query_top(
 /// Per-minute pageview counts across the window, gap-filled and oldest first.
 fn query_per_minute(
     conn: &Connection,
-    scope: &RealtimeScope,
+    scope: &Window,
     since: NaiveDateTime,
     until: NaiveDateTime,
 ) -> Result<Vec<u64>, duckdb::Error> {
@@ -314,7 +245,8 @@ mod tests {
     }
 
     fn snapshot(db: &TestDb, window: u32) -> RealtimeSnapshot {
-        query_realtime_at(&db.conn, "test.com", window, &[], now()).unwrap()
+        let scope = QueryScope::new("test.com", "", "", "30 minutes");
+        query_realtime(&db.conn, window_scope(scope, window, now()), window, now()).unwrap()
     }
 
     #[test]
@@ -439,23 +371,5 @@ mod tests {
             )
             .unwrap();
         assert_eq!(snapshot(&db, 5).current_visitors, 1);
-    }
-
-    #[test]
-    fn test_realtime_uses_the_wall_clock_by_default() {
-        // `query_realtime` must reach the same rows as `query_realtime_at` with
-        // the current instant, or the public entry point is untested.
-        let db = TestDb::new();
-        let ts = Utc::now().naive_utc() - chrono::Duration::seconds(30);
-        db.conn
-            .execute(
-                "INSERT INTO events (site_id, visitor_id, timestamp, event_name, pathname)
-                 VALUES ('test.com', 'v1', ?, 'pageview', '/')",
-                duckdb::params![ts],
-            )
-            .unwrap();
-        let snap = query_realtime(&db.conn, "test.com", 5, &[]).unwrap();
-        assert_eq!(snap.current_visitors, 1);
-        assert_eq!(snap.pageviews, 1);
     }
 }

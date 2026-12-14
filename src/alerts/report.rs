@@ -173,8 +173,15 @@ const CHAT_ITEM_MAX_CHARS: usize = 60;
 /// Dropping `<`, `>`, `@`, `[`, `]`, `(`, `)`, `*`, backtick, `|` and control
 /// characters is what stops mentions, links and formatting; replacing rather
 /// than deleting keeps a path recognisably a path.
+///
+/// `://` is broken up as well: a path can contain a whole URL, and a chat service
+/// would make it a link. The product's own `(unknown)` is said in words.
 fn chat_safe(value: &str) -> String {
+    if value == crate::query::UNKNOWN_VALUE {
+        return "direct or unknown".to_string();
+    }
     let mut out: String = value
+        .replace("://", ":/ /")
         .chars()
         .take(CHAT_ITEM_MAX_CHARS)
         .map(|c| {

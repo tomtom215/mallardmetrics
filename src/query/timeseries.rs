@@ -15,6 +15,8 @@ pub struct TimeBucket {
 pub enum Granularity {
     Hour,
     Day,
+    /// Weeks start on Monday. The first and last may lie partly outside the range.
+    Week,
 }
 
 impl Granularity {
@@ -22,13 +24,14 @@ impl Granularity {
         match self {
             Self::Hour => "hour",
             Self::Day => "day",
+            Self::Week => "week",
         }
     }
 
     const fn format_str(self) -> &'static str {
         match self {
             Self::Hour => "%Y-%m-%d %H:00",
-            Self::Day => "%Y-%m-%d",
+            Self::Day | Self::Week => "%Y-%m-%d",
         }
     }
 
@@ -36,6 +39,7 @@ impl Granularity {
         match self {
             Self::Hour => "1 hour",
             Self::Day => "1 day",
+            Self::Week => "7 days",
         }
     }
 
@@ -45,21 +49,25 @@ impl Granularity {
             // 90 days of hourly buckets; the API caps ranges well below this.
             Self::Hour => 2_200,
             // A little over a year of daily buckets.
-            Self::Day => 400,
+            Self::Day | Self::Week => 400,
         }
     }
 
     /// Choose a granularity that keeps the series readable for a given span.
     pub const fn for_span_days(days: i64) -> Self {
-        if days <= 2 { Self::Hour } else { Self::Day }
+        match days {
+            ..=2 => Self::Hour,
+            3..=120 => Self::Day,
+            _ => Self::Week,
+        }
     }
 }
 
 /// Query a time series, emitting a row for every bucket in range.
 ///
-/// Buckets with no events are returned with zero counts. Previously they were
-/// simply absent, so a chart drawn from the result connected the days on either
-/// side of an outage and showed traffic that never happened.
+/// Buckets with no events are returned with zero counts. If they were absent,
+/// a chart would join the days on either side of an outage and show traffic
+/// that never happened.
 ///
 /// # Errors
 ///
@@ -268,7 +276,8 @@ mod tests {
         assert_eq!(Granularity::for_span_days(1), Granularity::Hour);
         assert_eq!(Granularity::for_span_days(2), Granularity::Hour);
         assert_eq!(Granularity::for_span_days(7), Granularity::Day);
-        assert_eq!(Granularity::for_span_days(365), Granularity::Day);
+        assert_eq!(Granularity::for_span_days(90), Granularity::Day);
+        assert_eq!(Granularity::for_span_days(365), Granularity::Week);
     }
 
     #[test]

@@ -17,8 +17,14 @@ pub struct QueryCache {
     pub evictions: Arc<AtomicU64>,
 }
 
+/// Most bytes of results kept. Entries vary from a few hundred bytes to hundreds
+/// of kilobytes, so a limit on their number alone does not bound memory.
+const MAX_BYTES: usize = 64 * 1024 * 1024;
+
 struct Inner {
     entries: HashMap<String, CacheEntry>,
+    /// Total of [`CacheEntry::size`] over `entries`.
+    bytes: usize,
     /// Monotonic counter used to order entries by last access for LRU eviction.
     clock: u64,
     /// Bumped by every invalidation. See [`QueryCache::epoch`].
@@ -33,6 +39,31 @@ struct CacheEntry {
     site_id: Arc<str>,
 }
 
+impl CacheEntry {
+    fn size(&self, key: &str) -> usize {
+        key.len() + self.value.len()
+    }
+}
+
+impl Inner {
+    fn remove(&mut self, key: &str) {
+        if let Some(entry) = self.entries.remove(key) {
+            self.bytes -= entry.size(key);
+        }
+    }
+
+    fn retain(&mut self, keep: impl Fn(&CacheEntry) -> bool) {
+        let bytes = &mut self.bytes;
+        self.entries.retain(|key, entry| {
+            let kept = keep(entry);
+            if !kept {
+                *bytes -= entry.size(key);
+            }
+            kept
+        });
+    }
+}
+
 impl QueryCache {
     /// Create a cache with the given TTL in seconds and entry cap.
     ///
@@ -42,6 +73,7 @@ impl QueryCache {
         Self {
             inner: Arc::new(Mutex::new(Inner {
                 entries: HashMap::new(),
+                bytes: 0,
                 clock: 0,
                 epoch: 0,
             })),
@@ -74,7 +106,7 @@ impl QueryCache {
                 }
                 Some(_) => {
                     // Expired: drop it now rather than waiting for the sweep.
-                    inner.entries.remove(key);
+                    inner.remove(key);
                     None
                 }
                 None => None,
@@ -89,11 +121,6 @@ impl QueryCache {
     }
 
     /// Insert a value, evicting the least-recently-used entry if the cache is full.
-    ///
-    /// The previous implementation dropped the *new* entry when the cache was
-    /// full, so a saturated cache froze permanently: every subsequent query
-    /// missed until the TTL sweep happened to clear space, and hot keys could
-    /// never displace cold ones.
     pub fn insert(&self, key: CacheKey, value: impl Into<Arc<str>>) {
         if self.is_disabled() {
             return;
@@ -136,34 +163,41 @@ impl QueryCache {
         inner.clock += 1;
         let now = inner.clock;
 
-        if self.max_entries > 0 && !inner.entries.contains_key(&key) {
-            let ttl = self.ttl;
-            if inner.entries.len() >= self.max_entries {
-                inner.entries.retain(|_, e| e.inserted_at.elapsed() <= ttl);
-            }
-            while inner.entries.len() >= self.max_entries {
-                let Some(victim) = inner
-                    .entries
-                    .iter()
-                    .min_by_key(|(_, e)| e.last_used)
-                    .map(|(k, _)| k.clone())
-                else {
-                    break;
-                };
-                inner.entries.remove(&victim);
-                self.evictions.fetch_add(1, Ordering::Relaxed);
-            }
+        let entry = CacheEntry {
+            value,
+            inserted_at: Instant::now(),
+            last_used: now,
+            site_id,
+        };
+        let size = entry.size(&key);
+        // One result must not push out everything else.
+        if size > MAX_BYTES / 8 {
+            return;
         }
+        inner.remove(&key);
 
-        inner.entries.insert(
-            key,
-            CacheEntry {
-                value,
-                inserted_at: Instant::now(),
-                last_used: now,
-                site_id,
-            },
-        );
+        let full = |inner: &Inner| {
+            inner.bytes + size > MAX_BYTES
+                || (self.max_entries > 0 && inner.entries.len() >= self.max_entries)
+        };
+        if full(inner) {
+            let ttl = self.ttl;
+            inner.retain(|e| e.inserted_at.elapsed() <= ttl);
+        }
+        while full(inner) {
+            let Some(victim) = inner
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            inner.remove(&victim);
+            self.evictions.fetch_add(1, Ordering::Relaxed);
+        }
+        inner.bytes += size;
+        inner.entries.insert(key, entry);
     }
 
     /// Remove expired entries.
@@ -171,8 +205,7 @@ impl QueryCache {
         let ttl = self.ttl;
         self.inner
             .lock()
-            .entries
-            .retain(|_, entry| entry.inserted_at.elapsed() <= ttl);
+            .retain(|entry| entry.inserted_at.elapsed() <= ttl);
     }
 
     /// Drop every entry whose data belongs to `site_id`.
@@ -188,7 +221,8 @@ impl QueryCache {
     pub fn invalidate_site(&self, site_id: &str) {
         let mut inner = self.inner.lock();
         inner.epoch += 1;
-        inner.entries.retain(|_, entry| &*entry.site_id != site_id);
+        // An entry of no one site (the site list) counts this one too.
+        inner.retain(|entry| !entry.site_id.is_empty() && &*entry.site_id != site_id);
     }
 
     /// Remove every entry.
@@ -196,6 +230,7 @@ impl QueryCache {
         let mut inner = self.inner.lock();
         inner.epoch += 1;
         inner.entries.clear();
+        inner.bytes = 0;
     }
 
     /// Number of entries currently held.
@@ -399,7 +434,7 @@ mod tests {
 
     #[test]
     fn test_a_result_computed_before_an_invalidation_is_not_cached_after_it() {
-        // Regression (S-10): `cached_query` read the cache, ran the query and
+        // Regression: `cached_query` read the cache, ran the query and
         // inserted, with nothing tying the insert to an erasure that happened in
         // between. The erasure's invalidation ran, then the in-flight query put
         // its pre-erasure rows back for a full TTL.
@@ -603,5 +638,20 @@ mod prop_tests {
             let newest = format!("k{}", inserts - 1);
             prop_assert!(cache.get(&newest).is_some(), "newest key was evicted");
         }
+    }
+
+    #[test]
+    fn test_the_cache_is_bounded_by_bytes() {
+        let cache = QueryCache::new(60, 0);
+        let megabyte = "x".repeat(1024 * 1024);
+        for i in 0..100 {
+            cache.insert(cache_key("e", "a.com", &[&i.to_string()]), megabyte.clone());
+        }
+        assert!(cache.inner.lock().bytes <= MAX_BYTES);
+        assert!((60..=64).contains(&cache.len()), "{}", cache.len());
+        cache.insert(CacheKey::new("huge", "a.com"), "x".repeat(MAX_BYTES / 4));
+        assert!(cache.get("huge").is_none(), "one result may not fill it");
+        cache.invalidate_site("a.com");
+        assert_eq!(cache.inner.lock().bytes, 0, "the total follows removals");
     }
 }

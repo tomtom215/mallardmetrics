@@ -54,6 +54,8 @@ pub fn network_key(ip: &str) -> std::borrow::Cow<'_, str> {
 pub struct RateLimiter {
     buckets: Arc<Mutex<HashMap<String, Bucket>>>,
     capacity: u32,
+    /// Tokens added to each bucket per second.
+    refill: f64,
     max_keys: usize,
     /// Number of buckets dropped early because the map was full.
     pub capacity_evictions: Arc<AtomicU64>,
@@ -86,6 +88,7 @@ impl RateLimiter {
         Self {
             buckets: Arc::new(Mutex::new(HashMap::new())),
             capacity,
+            refill: f64::from(capacity),
             max_keys,
             capacity_evictions: Arc::new(AtomicU64::new(0)),
         }
@@ -94,6 +97,15 @@ impl RateLimiter {
     /// Create a disabled rate limiter (used by tests and by "0 = no limit").
     pub fn disabled() -> Self {
         Self::new(0, 0)
+    }
+
+    /// The same limiter with a budget that never refills, so a test can count
+    /// refusals exactly however slowly it runs.
+    #[cfg(any(test, feature = "testing"))]
+    #[must_use]
+    pub const fn without_refill(mut self) -> Self {
+        self.refill = 0.0;
+        self
     }
 
     /// Returns true when this limiter allows everything.
@@ -115,7 +127,7 @@ impl RateLimiter {
 
         if let Some(bucket) = buckets.get_mut(key) {
             let elapsed = now.duration_since(bucket.last_refill).as_secs_f64();
-            bucket.tokens = elapsed.mul_add(cap, bucket.tokens).min(cap);
+            bucket.tokens = elapsed.mul_add(self.refill, bucket.tokens).min(cap);
             bucket.last_refill = now;
             return if bucket.tokens >= 1.0 {
                 bucket.tokens -= 1.0;
@@ -297,7 +309,7 @@ mod tests {
 
     #[test]
     fn test_new_key_is_admitted_when_the_map_is_full_of_active_keys() {
-        // SI-07 regression: at the cap every new key was refused, so 10,000
+        // at the cap every new key was refused, so 10,000
         // cheap requests with distinct keys turned genuine new visitors away
         // with a 429 for as long as the attacker kept it up.
         let rl = RateLimiter::new(10, 8);

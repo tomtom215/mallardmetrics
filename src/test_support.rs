@@ -1,4 +1,4 @@
-//! Shared test fixtures for building an [`AppState`].
+//! Shared test fixtures for building an [`AppState`](crate::ingest::handler::AppState).
 //!
 //! `AppState` has thirty-odd fields, and the previous suite built it by hand in
 //! five separate places. Adding one field meant editing all five, and a test
@@ -190,7 +190,7 @@ impl AppStateBuilder {
     }
 
     /// Build the state over a database and reader pool the test made itself,
-    /// for tests that need real, independent reader connections (L28) or
+    /// for tests that need real, independent reader connections or
     /// control over which connections have the behavioral extension.
     ///
     /// Loads nothing: the extension flag starts false unless
@@ -220,7 +220,10 @@ impl AppStateBuilder {
             buffer,
             readers,
             tier_lock,
-            secret: "test-secret".to_string(),
+            salts: crate::ingest::visitor_id::Salts::in_memory(
+                "test-secret".to_string(),
+                self.visitor_salt_rotation_days,
+            ),
             allowed_sites: self.allowed_sites,
             geoip: GeoIpReader::open(None),
             datacenter: self.datacenter,
@@ -239,6 +242,7 @@ impl AppStateBuilder {
                 self.max_login_attempts,
                 self.login_lockout_secs,
             ),
+            health: crate::server::HealthCheck::default(),
             http_metrics: Arc::default(),
             events_ingested_total: Arc::new(AtomicU64::new(0)),
             flush_failures_total: Arc::new(AtomicU64::new(0)),
@@ -299,4 +303,20 @@ pub fn require_behavioral(state: &AppState, what: &str) -> bool {
     );
     eprintln!("skipping {what}: behavioral extension unavailable");
     false
+}
+
+/// Load something from a directory, then put a file in the directory's place, so
+/// that every later write fails whatever user runs the tests (root ignores file
+/// modes). Keep the returned guard alive.
+#[cfg(test)]
+pub(crate) fn then_unwritable<T>(
+    load: impl FnOnce(&std::path::Path) -> T,
+) -> (tempfile::TempDir, T) {
+    let guard = tempfile::tempdir().expect("a temporary directory");
+    let dir = guard.path().join("data");
+    std::fs::create_dir(&dir).expect("create the data directory");
+    let loaded = load(&dir);
+    std::fs::remove_dir_all(&dir).expect("remove the data directory");
+    std::fs::write(&dir, b"in the way").expect("block the data directory");
+    (guard, loaded)
 }

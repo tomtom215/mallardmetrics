@@ -21,7 +21,8 @@ FORMATS:
 
 OPTIONS:
     --site-id <ID>      Site the events are recorded under (required)
-    --file <PATH|->     Input file, or - for standard input (required)
+    --file <PATH|->     Input file, or - for standard input (required). Repeat it for an
+                        export in several files; line numbers then run through all of them
     --dry-run           Validate and count; open no database, write nothing
     --skip-invalid      Import the valid lines even if some are invalid
     --all-events        Also import the source's bookkeeping events
@@ -35,7 +36,7 @@ Settings (data directory, privacy mode) are read exactly as the server reads the
 pub struct Args {
     pub format: Format,
     pub site_id: String,
-    pub file: String,
+    pub files: Vec<String>,
     pub dry_run: bool,
     pub skip_invalid: bool,
     pub all_events: bool,
@@ -49,7 +50,7 @@ pub struct Args {
 /// A message describing the first problem.
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut format = None;
-    let (mut site_id, mut file, mut config) = (None, None, None);
+    let (mut site_id, mut files, mut config) = (None, Vec::new(), None);
     let (mut dry_run, mut skip_invalid, mut all_events) = (false, false, false);
 
     let mut iter = args.iter();
@@ -61,7 +62,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         };
         match arg.as_str() {
             "--site-id" => site_id = Some(value("--site-id")?),
-            "--file" => file = Some(value("--file")?),
+            "--file" => files.push(value("--file")?),
             "--config" => config = Some(PathBuf::from(value("--config")?)),
             "--dry-run" => dry_run = true,
             "--skip-invalid" => skip_invalid = true,
@@ -83,10 +84,13 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         }
     }
 
+    if files.is_empty() {
+        return Err("missing --file".to_string());
+    }
     Ok(Args {
         format: format.ok_or("missing FORMAT")?,
         site_id: site_id.ok_or("missing --site-id")?,
-        file: file.ok_or("missing --file")?,
+        files,
         dry_run,
         skip_invalid,
         all_events,
@@ -128,13 +132,23 @@ fn generate_secret(path: &std::path::Path) -> Result<Vec<u8>, String> {
     Ok(secret.into_bytes())
 }
 
-fn open_input(file: &str) -> Result<Box<dyn BufRead>, String> {
-    if file == "-" {
-        return Ok(Box::new(BufReader::new(std::io::stdin().lock())));
+/// The input files one after the other, as a single stream of lines.
+fn open_input(files: &[String]) -> Result<Box<dyn BufRead>, String> {
+    let mut input: Box<dyn BufRead> = Box::new(std::io::empty());
+    for file in files {
+        let next: Box<dyn BufRead> = if file == "-" {
+            Box::new(BufReader::new(std::io::stdin().lock()))
+        } else {
+            std::fs::File::open(file)
+                .map(|f| Box::new(BufReader::with_capacity(1 << 20, f)))
+                .map_err(|e| format!("cannot open {file}: {e}"))?
+        };
+        // A file may end without a newline; its last line is still its own.
+        let newline: &[u8] = b"\n";
+        let joined = std::io::Read::chain(input, next);
+        input = Box::new(std::io::Read::chain(joined, newline));
     }
-    std::fs::File::open(file)
-        .map(|f| Box::new(BufReader::with_capacity(1 << 20, f)) as Box<dyn BufRead>)
-        .map_err(|e| format!("cannot open {file}: {e}"))
+    Ok(input)
 }
 
 fn print_errors(report: &Report) {
@@ -164,6 +178,14 @@ pub fn run(args: &[String]) -> i32 {
         Ok(report) => {
             print_errors(&report);
             print!("{}", report.render());
+            if args.files.len() == 1 && report.already_present > 0 {
+                eprintln!(
+                    "note: {} event(s) were already stored and were left alone. If timestamps are \
+                     rounded (gdpr_mode), two views of a page in one hour look the same: give every \
+                     file of an export to one command, or the later ones lose such views.",
+                    report.already_present
+                );
+            }
             0
         }
         Err(ImportError::Invalid(report)) => {
@@ -205,7 +227,7 @@ fn execute(args: &Args) -> Result<Report, ImportError> {
         )));
     }
 
-    let input = open_input(&args.file).map_err(ImportError::Other)?;
+    let input = open_input(&args.files).map_err(ImportError::Other)?;
 
     if args.dry_run {
         // A dry run needs no secret and no database, so it also works while the
@@ -241,7 +263,12 @@ fn execute(args: &Args) -> Result<Report, ImportError> {
             limit.replace('\'', "''")
         ))?;
     }
-    if let Some(threads) = config.duckdb_threads {
+    // Each thread needs working memory of its own, so under a limit a many-core
+    // machine runs out where a small one succeeds.
+    let threads = config
+        .duckdb_threads
+        .or_else(|| config.duckdb_memory_limit.as_ref().map(|_| 4));
+    if let Some(threads) = threads {
         conn.execute_batch(&format!("SET threads = {threads}"))?;
     }
     let storage = ParquetStorage::new(&config.events_dir(), config.compact_after_files);
@@ -271,7 +298,7 @@ mod tests {
         .unwrap();
         assert_eq!(parsed.format, Format::Ga4BigQuery);
         assert_eq!(parsed.site_id, "example.com");
-        assert_eq!(parsed.file, "-");
+        assert_eq!(parsed.files, ["-"]);
         assert!(parsed.dry_run && parsed.skip_invalid && !parsed.all_events);
     }
 
@@ -291,5 +318,25 @@ mod tests {
             let err = parse_args(&args(list)).unwrap_err();
             assert!(err.contains(needle), "{list:?} -> {err}");
         }
+    }
+
+    #[test]
+    fn several_files_are_read_as_one_whether_or_not_they_end_in_a_newline() {
+        let dir = tempfile::tempdir().unwrap();
+        let files: Vec<String> = [("a", "1\n2"), ("b", "3\n"), ("c", "4")]
+            .iter()
+            .map(|(name, text)| {
+                let path = dir.path().join(name);
+                std::fs::write(&path, text).unwrap();
+                path.to_string_lossy().into_owned()
+            })
+            .collect();
+        let lines: Vec<String> = open_input(&files)
+            .unwrap()
+            .lines()
+            .map(Result::unwrap)
+            .filter(|line| !line.is_empty())
+            .collect();
+        assert_eq!(lines, ["1", "2", "3", "4"]);
     }
 }

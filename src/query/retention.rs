@@ -6,8 +6,6 @@ use serde::{Deserialize, Serialize};
 /// Minimum and maximum cohort periods.
 ///
 /// The behavioral extension's `retention()` accepts 2–32 boolean conditions.
-/// The API previously advertised 1–52 weeks, so `weeks=1` and `weeks>32` both
-/// produced a binder error that was swallowed and reported as "no data".
 pub const MIN_PERIODS: u32 = 2;
 pub const MAX_PERIODS: u32 = 32;
 
@@ -61,11 +59,8 @@ pub const fn scan_lookback_days(lookback_days: u32) -> u32 {
 
 /// Query weekly retention cohorts.
 ///
-/// Returns per-visitor retention counts. The previous implementation grouped
-/// only by cohort week, so `retention()` aggregated every visitor in the cohort
-/// into a single boolean array: an entry was `true` if *any one* visitor
-/// returned that week. That is a "did anybody come back" flag, not retention,
-/// and for any active site it was `true` almost everywhere.
+/// Grouped per visitor first: `retention()` over a whole cohort would say
+/// whether *anyone* came back, not how many did.
 ///
 /// `lookback_days` is how far before the report's start a visitor ID can have
 /// been seen: the configured `visitor_salt_rotation_days`. A `visitor_id` is an
@@ -96,7 +91,7 @@ pub fn query_retention(
 }
 
 /// [`query_retention`] with the current instant supplied, so which weeks are
-/// complete can be tested exactly (LESSONS L23).
+/// complete can be tested exactly.
 ///
 /// # Errors
 ///
@@ -112,6 +107,7 @@ pub fn query_retention_at(
         return Ok(Vec::new());
     }
 
+    let scope = &scope.clone().with_reach(scan_lookback_days(lookback_days));
     let sql = retention_sql(weeks, scope);
     let mut stmt = conn.prepare(&sql)?;
     let weeks_usize = weeks as usize;
@@ -440,7 +436,7 @@ mod tests {
 
     #[test]
     fn test_weeks_that_have_not_happened_are_marked_incomplete() {
-        // Regression (S-08): a cohort near the end of the report showed 0%
+        // Regression: a cohort near the end of the report showed 0%
         // retention for weeks that were still in the future, which read as
         // "nobody came back". `complete_weeks` says how much of the row is
         // real. Week 0 is 2024-01-01..08, week 1 ends 01-15, week 2 ends 01-22.
@@ -467,7 +463,7 @@ mod tests {
 
     #[test]
     fn test_a_cohort_week_that_starts_before_the_window_is_flagged() {
-        // Regression (S-08): visitors first seen on Monday and Tuesday of the
+        // Regression: visitors first seen on Monday and Tuesday of the
         // cohort week are not in a report starting on Wednesday 2024-01-03, so
         // the cohort is smaller than the week's real intake. It was reported as
         // if it were whole.
@@ -491,7 +487,7 @@ mod tests {
 
     #[test]
     fn test_the_first_seen_scan_reads_only_the_identity_lifetime() {
-        // Regression (S-08): `first_seen` had only an upper bound, so every
+        // Regression: `first_seen` had only an upper bound, so every
         // request read the site's whole history. A visitor ID cannot outlive
         // the salt rotation, so `lookback_days` bounds the scan.
         let db = TestDb::new();

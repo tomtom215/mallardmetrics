@@ -22,9 +22,8 @@ pub struct BackupParams {
 /// POST /api/admin/backup — snapshot both storage tiers while serving.
 ///
 /// Admin scope. Writes `<data_dir>/backups/<name>/` containing the database, the
-/// Parquet files, the small state files a restore needs (`.secret`,
-/// `admin.json`, `api_keys.json`, whichever exist) and a manifest, owner-only,
-/// and answers with what it holds. Queries and
+/// Parquet files, the state files a restore needs (`backup::STATE_FILES`) and a
+/// manifest, owner-only, and answers with what it holds. Queries and
 /// flushes pause while it runs (it takes the same lock a flush does); the
 /// Parquet half is hard links, so the pause is short unless the hot table is
 /// large. An existing backup of the same name is a `409`, never overwritten.
@@ -44,6 +43,8 @@ pub async fn create_backup(
         let name = name.clone();
         tokio::task::spawn_blocking(move || {
             std::fs::create_dir_all(&state.backup_dir)?;
+            // The snapshot copies the database, so put accepted events there first.
+            state.buffer.commit().map_err(std::io::Error::other)?;
             backup::create_backup(
                 state.buffer.conn(),
                 &state.tier_lock,

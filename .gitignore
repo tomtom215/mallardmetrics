@@ -1,5 +1,6 @@
 # Build artifacts
 /target
+/dist
 docs/book/
 
 # Runtime data
@@ -16,10 +17,8 @@ lcov.info
 # GeoIP database (download separately)
 *.mmdb
 
-# Node.js (not used in build, but prevents accidental commits)
+# Node.js (browser tests only; the product has no Node build)
 node_modules/
-package.json
-package-lock.json
 
 # OS metadata
 .DS_Store
@@ -36,3 +35,6 @@ Thumbs.db
 
 # Log files
 *.log
+
+# Python wheels
+*.whl

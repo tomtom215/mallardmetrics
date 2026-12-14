@@ -1,66 +1,37 @@
-# Deploy documentation to GitHub Pages via mdBook.
-#
-# Triggered on push to main or manual dispatch.
-
-name: Deploy Documentation
+name: Documentation
 
 on:
+  pull_request:
+    paths: ["docs/**", ".github/workflows/pages.yml"]
   push:
     branches: [main]
+    paths: ["docs/**", ".github/workflows/pages.yml"]
   workflow_dispatch:
 
-# Least privilege: only the deploy job below may write to Pages or mint an
-# OIDC token.
 permissions:
   contents: read
 
-concurrency:
-  group: "pages"
-  cancel-in-progress: false
-
 jobs:
   build:
-    name: Build documentation
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install mdBook
-        run: |
-          set -euo pipefail
-          mkdir -p "$HOME/.local/bin"
-
-          MDBOOK_VERSION="v0.4.40"
-          MDBOOK_URL="https://github.com/rust-lang/mdBook/releases/download/${MDBOOK_VERSION}/mdbook-${MDBOOK_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
-          MDBOOK_SHA256="9ef07fd288ba58ff3b99d1c94e6d414d431c9a61fdb20348e5beb74b823d546b"
-
-          curl -sSL "$MDBOOK_URL" -o /tmp/mdbook.tar.gz
-          echo "$MDBOOK_SHA256  /tmp/mdbook.tar.gz" | sha256sum -c -
-          tar -xz -C "$HOME/.local/bin" -f /tmp/mdbook.tar.gz
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-
-      - name: Build book
-        run: mdbook build docs
-
-      - name: Verify build output
-        run: |
-          if [ ! -d docs/book ]; then
-            echo "::error::docs/book directory not found — mdbook build may have failed."
-            exit 1
-          fi
-          echo "Book built successfully: $(find docs/book -name '*.html' | wc -l) HTML files"
-
-      - name: Upload artifact
-        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: mdbook@0.5.4
+      - run: mdbook build docs
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        if: github.event_name != 'pull_request'
         with:
           path: docs/book
 
   deploy:
-    name: Deploy to GitHub Pages
     needs: build
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    concurrency: pages
     permissions:
       pages: write
       id-token: write
@@ -68,6 +39,5 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@cd2ce8fcbc39b97be8ca5fce6e763baed58fa128 # v5.0.0
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

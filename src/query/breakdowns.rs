@@ -1,6 +1,8 @@
 use super::{QueryScope, sessions};
+use crate::ingest::referrer::{Kind, source_spellings};
 use duckdb::Connection;
 use serde::{Deserialize, Serialize};
+use std::sync::LazyLock;
 
 /// A breakdown row: dimension value plus counts.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -14,18 +16,12 @@ pub struct BreakdownRow {
     /// Sessions that began (entry pages) or ended (exit pages) on this page.
     ///
     /// Only the session-derived dimensions report it. For them `pageviews` and
-    /// `events` are totals over those sessions, and this is the number of
-    /// entrances or exits: the figure `pageviews` used to show under the wrong
-    /// name.
+    /// `events` are totals over those sessions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sessions: Option<u64>,
 }
 
 /// Dimensions a breakdown can group by.
-///
-/// Every column the ingest path populates is exposed. The previous release
-/// collected `utm_*`, `region` and `city` on every event but offered no way to
-/// query any of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dimension {
     Page,
@@ -33,6 +29,8 @@ pub enum Dimension {
     ExitPage,
     Referrer,
     ReferrerSource,
+    /// How the visit arrived: search, social, email, direct and so on.
+    Channel,
     CountryCode,
     Region,
     City,
@@ -51,15 +49,44 @@ pub enum Dimension {
 }
 
 impl Dimension {
-    /// The `events_all` column this dimension groups by.
+    /// The event columns that say where a visit came from.
+    pub const ACQUISITION_COLUMNS: [&'static str; 7] = [
+        "referrer",
+        "referrer_source",
+        "utm_source",
+        "utm_medium",
+        "utm_campaign",
+        "utm_content",
+        "utm_term",
+    ];
+
+    /// Whether this describes where a visit came from, and so belongs to the visit
+    /// as a whole. See [`QueryScope::attributed`].
+    pub const fn is_acquisition(self) -> bool {
+        matches!(
+            self,
+            Self::Referrer
+                | Self::ReferrerSource
+                | Self::Channel
+                | Self::UtmSource
+                | Self::UtmMedium
+                | Self::UtmCampaign
+                | Self::UtmContent
+                | Self::UtmTerm
+        )
+    }
+
+    /// The SQL expression this dimension groups by, usually a column.
     ///
-    /// Interpolated into SQL, which is safe because the value comes from this
-    /// fixed enum and never from request input.
-    pub const fn column_name(self) -> &'static str {
+    /// Interpolated into SQL, which is safe because it comes from this fixed enum
+    /// and never from request input.
+    pub const fn expression(self) -> &'static str {
         match self {
             Self::Page | Self::EntryPage | Self::ExitPage => "pathname",
             Self::Referrer => "referrer",
             Self::ReferrerSource => "referrer_source",
+            // Only there when the scope is attributed. See [`QueryScope::events`].
+            Self::Channel => "channel",
             Self::CountryCode => "country_code",
             Self::Region => "region",
             Self::City => "city",
@@ -78,10 +105,8 @@ impl Dimension {
         }
     }
 
-    /// Whether this dimension needs the behavioral extension.
-    ///
-    /// Entry and exit pages are defined per session, so they need `sessionize`.
-    pub const fn requires_behavioral(self) -> bool {
+    /// Whether this dimension is a property of a session rather than of an event.
+    pub const fn is_session_level(self) -> bool {
         matches!(self, Self::EntryPage | Self::ExitPage)
     }
 
@@ -93,6 +118,7 @@ impl Dimension {
             "exit-pages" => Self::ExitPage,
             "referrers" => Self::Referrer,
             "sources" => Self::ReferrerSource,
+            "channels" => Self::Channel,
             "countries" => Self::CountryCode,
             "regions" => Self::Region,
             "cities" => Self::City,
@@ -120,6 +146,7 @@ impl Dimension {
             Self::ExitPage => "exit-pages",
             Self::Referrer => "referrers",
             Self::ReferrerSource => "sources",
+            Self::Channel => "channels",
             Self::CountryCode => "countries",
             Self::Region => "regions",
             Self::City => "cities",
@@ -145,6 +172,7 @@ impl Dimension {
         "exit-pages",
         "referrers",
         "sources",
+        "channels",
         "countries",
         "regions",
         "cities",
@@ -163,6 +191,52 @@ impl Dimension {
     ];
 }
 
+/// The expression behind the `channel` column of [`QueryScope::events`].
+pub(super) fn channel_sql() -> &'static str {
+    &CHANNEL_SQL
+}
+
+/// The channel of a visit, from its source and campaign tags.
+///
+/// Tags win over the referrer, because the site's owner wrote them. "Campaigns"
+/// is a tagged visit whose tags match nothing more specific.
+static CHANNEL_SQL: LazyLock<String> = LazyLock::new(|| {
+    let named = |kind: Kind| {
+        let mut names: Vec<String> = source_spellings()
+            .filter(|(_, k)| *k == kind)
+            .map(|(name, _)| format!("'{name}'"))
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names.join(", ")
+    };
+    // `utm_source=google`, `utm_source=google.com` and a Google referrer are the
+    // same source.
+    let source = "lower(COALESCE(utm_source, referrer_source))";
+    let medium = "lower(COALESCE(utm_medium, ''))";
+    format!(
+        "CASE
+            WHEN regexp_matches({medium}, '^(cpc|ppc|cpm|cpv|paid.*|display|banner|retargeting)$')
+                THEN CASE WHEN {source} IN ({search}) THEN 'Paid Search'
+                          WHEN {source} IN ({social}) THEN 'Paid Social'
+                          ELSE 'Paid Other' END
+            WHEN {medium} IN ('email', 'e-mail', 'newsletter') OR {source} IN ({email})
+                THEN 'Email'
+            WHEN {medium} = 'affiliate' THEN 'Affiliates'
+            WHEN {source} IN ({ai}) THEN 'AI Assistants'
+            WHEN {source} IN ({search}) THEN 'Organic Search'
+            WHEN {source} IN ({social}) OR {medium} = 'social' THEN 'Organic Social'
+            WHEN COALESCE(utm_source, utm_medium, utm_campaign) IS NOT NULL THEN 'Campaigns'
+            WHEN referrer_source IS NOT NULL THEN 'Referral'
+            ELSE 'Direct'
+         END",
+        search = named(Kind::Search),
+        social = named(Kind::Social),
+        email = named(Kind::Email),
+        ai = named(Kind::Ai),
+    )
+});
+
 /// Query a breakdown of events by a dimension.
 ///
 /// Entry and exit pages are session-level: each row counts the sessions that
@@ -173,20 +247,35 @@ impl Dimension {
 ///
 /// # Errors
 ///
-/// Returns an error if the query fails — including when an entry/exit-page
-/// breakdown is requested without the behavioral extension loaded — or if a
-/// row cannot be decoded. A row that fails to decode used to be dropped, so a
-/// partly unreadable result came back as a complete-looking report.
+/// Returns an error if the query fails or a row cannot be decoded.
 pub fn query_breakdown(
     conn: &Connection,
     scope: &QueryScope,
     dimension: Dimension,
     limit: usize,
 ) -> Result<Vec<BreakdownRow>, duckdb::Error> {
-    let sql = breakdown_sql(dimension, scope, limit);
+    let visit_scope;
+    let scope = if dimension.is_acquisition() {
+        visit_scope = scope.clone().attributed();
+        &visit_scope
+    } else {
+        scope
+    };
+    // Where visits came from, counted per visit: much less to sort than giving
+    // every event its visit's source first.
+    let per_visit = dimension.is_acquisition() && !scope.rounded && !scope.hides_visit_source();
+    let sql = if per_visit {
+        visit_breakdown_sql(dimension, scope, limit)
+    } else {
+        breakdown_sql(dimension, scope, limit)
+    };
     let mut stmt = conn.prepare(&sql)?;
-    let session_level = dimension.requires_behavioral();
-    let params = breakdown_params(dimension, scope);
+    let session_level = dimension.is_session_level();
+    let params = if per_visit || session_level {
+        sessions::per_session_params(scope)
+    } else {
+        scope.params()
+    };
 
     stmt.query_map(duckdb::params_from_iter(params), |row| {
         Ok(BreakdownRow {
@@ -204,13 +293,21 @@ pub fn query_breakdown(
     .collect()
 }
 
-/// The parameters [`breakdown_sql`] binds, in text order.
-fn breakdown_params(dimension: Dimension, scope: &QueryScope) -> Vec<&str> {
-    if dimension.requires_behavioral() {
-        sessions::per_session_params(scope)
-    } else {
-        scope.params()
-    }
+/// SQL for a breakdown by where visits came from.
+fn visit_breakdown_sql(dimension: Dimension, scope: &QueryScope, limit: usize) -> String {
+    format!(
+        "{cte}
+         SELECT source_value,
+                COUNT(DISTINCT visitor_id) AS visitors,
+                SUM(matching_pageviews)::UBIGINT,
+                SUM(matching_events)::UBIGINT
+         FROM per_visit
+         WHERE matching_events >= 1
+         GROUP BY source_value
+         ORDER BY visitors DESC, source_value
+         LIMIT {limit}",
+        cte = sessions::visits_cte(scope, Some(dimension))
+    )
 }
 
 /// SQL for a breakdown. Split out so it can be unit-tested.
@@ -220,7 +317,7 @@ fn breakdown_params(dimension: Dimension, scope: &QueryScope) -> Vec<&str> {
 /// parameter after a variable number of filter values — an ordering that is
 /// easy to get wrong and hard to notice.
 fn breakdown_sql(dimension: Dimension, scope: &QueryScope, limit: usize) -> String {
-    let col = dimension.column_name();
+    let col = dimension.expression();
 
     match dimension {
         Dimension::EntryPage | Dimension::ExitPage => {
@@ -264,7 +361,7 @@ fn breakdown_sql(dimension: Dimension, scope: &QueryScope, limit: usize) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::query::test_support::{TestDb, insert_pageview, scope};
+    use crate::query::test_support::{TestDb, filtered_scope, insert_pageview, scope};
 
     #[test]
     fn test_breakdown_by_page() {
@@ -721,7 +818,7 @@ mod tests {
 
     #[test]
     fn test_entry_pages_under_a_page_filter_report_where_the_visit_began() {
-        // Regression (S-02): sessions were rebuilt from the filtered rows, so
+        // Regression: sessions were rebuilt from the filtered rows, so
         // narrowing to `/pricing` made `/pricing` the entry page of every
         // session, whatever page the visitor actually landed on.
         let db = TestDb::new();
@@ -755,7 +852,7 @@ mod tests {
 
     #[test]
     fn test_entry_page_session_counts_agree_with_the_session_metrics() {
-        // Regression (S-03): entry/exit sessionised pageviews only while the
+        // Regression: entry/exit sessionised pageviews only while the
         // session metrics sessionised every event, so the two endpoints counted
         // different sessions for the same site. Here the visitor's pageviews
         // are 40 minutes apart: one visit when a custom event bridges them.
@@ -781,7 +878,7 @@ mod tests {
 
     #[test]
     fn test_entry_page_rows_count_pageviews_and_events_of_their_sessions() {
-        // Regression (S-13): `pageviews` and `events` were both the number of
+        // Regression: `pageviews` and `events` were both the number of
         // sessions, so a column labelled "pageviews" showed entrances.
         let db = TestDb::new();
         if !db.require_behavioral("entry page columns") {
@@ -839,10 +936,10 @@ mod tests {
 
     #[test]
     fn test_behavioral_requirement_flags() {
-        assert!(Dimension::EntryPage.requires_behavioral());
-        assert!(Dimension::ExitPage.requires_behavioral());
-        assert!(!Dimension::Page.requires_behavioral());
-        assert!(!Dimension::UtmSource.requires_behavioral());
+        assert!(Dimension::EntryPage.is_session_level());
+        assert!(Dimension::ExitPage.is_session_level());
+        assert!(!Dimension::Page.is_session_level());
+        assert!(!Dimension::UtmSource.is_session_level());
     }
 
     #[test]
@@ -881,5 +978,283 @@ mod tests {
         let sql = breakdown_sql(Dimension::EntryPage, &bad, 10);
         assert!(sql.contains("INTERVAL '30 minutes'"));
         assert!(!sql.contains("DROP TABLE"));
+    }
+
+    /// A visit that lands with `source` (and perhaps tags), then reads two more
+    /// pages without a referrer, as the tracker reports it.
+    fn visit(db: &TestDb, visitor: &str, source: Option<&str>, tags: Option<(&str, &str)>) {
+        for (minute, path) in [(0, "/landing"), (1, "/two"), (2, "/three")] {
+            let landing = minute == 0;
+            db.conn
+                .execute(
+                    "INSERT INTO events (site_id, visitor_id, timestamp, event_name, pathname,
+                                         referrer_source, utm_source, utm_medium)
+                     VALUES ('test.com', ?, CAST(? AS TIMESTAMP), 'pageview', ?, ?, ?, ?)",
+                    duckdb::params![
+                        visitor,
+                        format!("2024-01-15 10:0{minute}:00"),
+                        path,
+                        source.filter(|_| landing),
+                        tags.filter(|_| landing).map(|t| t.0),
+                        tags.filter(|_| landing).map(|t| t.1),
+                    ],
+                )
+                .unwrap();
+        }
+    }
+
+    fn rows(db: &TestDb, scope: &QueryScope, dimension: Dimension) -> Vec<(String, u64, u64)> {
+        query_breakdown(&db.conn, scope, dimension, 50)
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.value, r.visitors, r.pageviews))
+            .collect()
+    }
+
+    #[test]
+    fn test_a_visit_is_counted_once_under_the_source_it_arrived_from() {
+        let db = TestDb::new();
+        visit(&db, "v1", Some("Google"), None);
+        visit(&db, "v2", None, None);
+        // The same visitor, back directly two hours later.
+        db.insert_event("v1", "2024-01-15 12:30:00", "pageview", "/again");
+
+        let exact = scope("2024-01-01", "2024-02-01");
+        assert_eq!(
+            rows(&db, &exact, Dimension::ReferrerSource),
+            [
+                ("(unknown)".to_string(), 2, 4),
+                ("Google".to_string(), 1, 3)
+            ]
+        );
+        // Without exact times there are no visits; the visitor's source stands in.
+        let rounded = scope("2024-01-01", "2024-02-01").with_rounded_timestamps(true);
+        assert_eq!(
+            rows(&db, &rounded, Dimension::ReferrerSource),
+            [
+                ("(unknown)".to_string(), 1, 3),
+                ("Google".to_string(), 1, 4)
+            ]
+        );
+    }
+
+    #[test]
+    fn test_a_visits_source_and_tags_come_from_one_event() {
+        // In from Google, then onto a newsletter link within the same visit.
+        let db = TestDb::new();
+        db.conn
+            .execute_batch(
+                "INSERT INTO events (site_id, visitor_id, timestamp, event_name, pathname,
+                                     referrer_source, utm_source, utm_medium)
+                 VALUES ('test.com', 'v1', '2024-01-15 10:00:00', 'pageview', '/', NULL, NULL, NULL),
+                        ('test.com', 'v1', '2024-01-15 10:01:00', 'pageview', '/x', 'Google', NULL, NULL),
+                        ('test.com', 'v1', '2024-01-15 10:02:00', 'pageview', '/y', NULL, 'weekly', 'email')",
+            )
+            .unwrap();
+        let all = scope("2024-01-01", "2024-02-01");
+        for rounded in [false, true] {
+            let all = all.clone().with_rounded_timestamps(rounded);
+            for (dimension, value) in [
+                (Dimension::ReferrerSource, "Google"),
+                (Dimension::Channel, "Organic Search"),
+                (Dimension::UtmSource, "(unknown)"),
+            ] {
+                assert_eq!(rows(&db, &all, dimension), [(value.to_string(), 1, 3)]);
+            }
+        }
+        let email = filtered_scope("2024-01-01", "2024-02-01", "channels==Email");
+        assert_eq!(rows(&db, &email, Dimension::Page), []);
+    }
+
+    #[test]
+    fn test_a_visit_that_began_before_the_range_keeps_its_source() {
+        let db = TestDb::new();
+        db.conn
+            .execute_batch(
+                "INSERT INTO events (site_id, visitor_id, timestamp, event_name, pathname, referrer_source)
+                 VALUES ('test.com', 'v1', '2024-01-15 23:50:00', 'pageview', '/', 'Google'),
+                        ('test.com', 'v1', '2024-01-16 00:05:00', 'pageview', '/next', NULL)",
+            )
+            .unwrap();
+        let day = scope("2024-01-16", "2024-01-17");
+        assert_eq!(
+            rows(&db, &day, Dimension::ReferrerSource),
+            [("Google".to_string(), 1, 1)]
+        );
+    }
+
+    #[test]
+    fn test_any_source_can_be_filtered_on_whatever_it_contains() {
+        let db = TestDb::new();
+        for (i, source) in ["O'Brien", "a\\b", "x') OR (1=1) --", "caf\u{e9} \u{1f986}"]
+            .into_iter()
+            .enumerate()
+        {
+            visit(&db, &format!("v{i}"), Some(source), None);
+            let mut only = scope("2024-01-01", "2024-02-01");
+            only.filters = vec![crate::query::Filter {
+                dimension: Dimension::ReferrerSource,
+                negated: false,
+                value: source.to_string(),
+            }];
+            assert_eq!(
+                rows(&db, &only, Dimension::ReferrerSource),
+                [(source.to_string(), 1, 3)]
+            );
+        }
+    }
+
+    #[test]
+    fn test_sources_counted_per_visit_and_per_event_agree() {
+        // Visitors with several visits each, around midnight at both ends of the
+        // range, arriving from nowhere, one place or several.
+        let db = TestDb::new();
+        db.conn
+            .execute_batch(
+                "SELECT setseed(0.5);
+                 INSERT INTO events (site_id, visitor_id, timestamp, event_name, pathname,
+                                     referrer_source, utm_source, utm_medium)
+                 SELECT 'test.com', 'v' || (random() * 400)::INT,
+                        TIMESTAMP '2024-01-14 18:00:00' + to_microseconds((random() * 216e9)::BIGINT),
+                        CASE WHEN random() < 0.8 THEN 'pageview' ELSE 'signup' END,
+                        '/p' || (random() * 5)::INT,
+                        CASE WHEN random() < 0.1 THEN 'Google' WHEN random() < 0.1 THEN 'blog.example' END,
+                        CASE WHEN random() < 0.1 THEN 'weekly' END,
+                        CASE WHEN random() < 0.1 THEN 'email' WHEN random() < 0.1 THEN 'cpc' END
+                 FROM range(6000)",
+            )
+            .unwrap();
+        for filters in [
+            "",
+            "sources==Google",
+            "sources!=Google",
+            "sources==(unknown)",
+            "channels==Direct",
+            "channels!=Email;pages==/p1",
+            "pages!=/p1;sources==Google;utm-mediums==cpc",
+            "events==signup",
+        ] {
+            let mut all = scope("2024-01-15", "2024-01-17");
+            all.filters = crate::api::stats::parse_filters(filters).unwrap();
+            let per_event = all.clone().attributed();
+            let main = super::super::metrics::query_core_metrics(&db.conn, &all).unwrap();
+            let counts = super::super::metrics::query_event_metrics(&db.conn, &all).unwrap();
+            assert!(main.total_events > 0, "{filters}");
+            assert_eq!(
+                (
+                    main.unique_visitors,
+                    main.total_pageviews,
+                    main.total_events
+                ),
+                (
+                    counts.unique_visitors,
+                    counts.total_pageviews,
+                    counts.total_events
+                ),
+                "{filters}"
+            );
+            for dimension in [
+                Dimension::ReferrerSource,
+                Dimension::Channel,
+                Dimension::UtmSource,
+                Dimension::UtmMedium,
+            ] {
+                let mut stmt = db
+                    .conn
+                    .prepare(&breakdown_sql(dimension, &per_event, 50))
+                    .unwrap();
+                let expected = stmt
+                    .query_map(duckdb::params_from_iter(per_event.params()), |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })
+                    .unwrap()
+                    .collect::<Result<Vec<(String, u64, u64)>, _>>()
+                    .unwrap();
+                assert_eq!(rows(&db, &all, dimension), expected, "{filters}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_filtering_on_a_source_keeps_the_whole_visit() {
+        let db = TestDb::new();
+        visit(&db, "v1", Some("Google"), None);
+        visit(&db, "v2", Some("Bing"), None);
+        let google = filtered_scope("2024-01-01", "2024-02-01", "sources==Google");
+        assert_eq!(
+            rows(&db, &google, Dimension::Page),
+            [
+                ("/landing".to_string(), 1, 1),
+                ("/three".to_string(), 1, 1),
+                ("/two".to_string(), 1, 1)
+            ]
+        );
+    }
+
+    #[test]
+    fn test_channels() {
+        let db = TestDb::new();
+        let visits = [
+            (None, None, "Direct"),
+            (Some("Google"), None, "Organic Search"),
+            (Some("Google"), Some(("google", "cpc")), "Paid Search"),
+            (None, Some(("facebook", "paid_social")), "Paid Social"),
+            (None, Some(("acme", "display")), "Paid Other"),
+            (Some("Reddit"), None, "Organic Social"),
+            (Some("ChatGPT"), None, "AI Assistants"),
+            (Some("Gmail"), None, "Email"),
+            (None, Some(("weekly", "newsletter")), "Email"),
+            (None, Some(("partner", "affiliate")), "Affiliates"),
+            (None, Some(("flyer", "qr")), "Campaigns"),
+            (Some("ChatGPT"), Some(("chatgpt.com", "")), "AI Assistants"),
+            (Some("Facebook"), Some(("fb", "paid")), "Paid Social"),
+            (None, Some(("X", "cpc")), "Paid Social"),
+            (None, Some(("google.com", "")), "Organic Search"),
+            (Some("blog.example"), None, "Referral"),
+        ];
+        for (i, (source, tags, _)) in visits.iter().enumerate() {
+            visit(&db, &format!("v{i}"), *source, *tags);
+        }
+        let mut expected = std::collections::BTreeMap::<String, u64>::new();
+        for (_, _, channel) in visits {
+            *expected.entry(channel.to_string()).or_default() += 1;
+        }
+        let all = scope("2024-01-01", "2024-02-01");
+        let found: std::collections::BTreeMap<String, u64> = rows(&db, &all, Dimension::Channel)
+            .into_iter()
+            .map(|(channel, visitors, _)| (channel, visitors))
+            .collect();
+        assert_eq!(found, expected);
+
+        let paid = filtered_scope("2024-01-01", "2024-02-01", "channels==Paid Search");
+        assert_eq!(rows(&db, &paid, Dimension::Page).len(), 3);
+    }
+
+    #[test]
+    fn test_a_segment_that_is_a_boundary_does_not_show_a_source_from_outside_it() {
+        let db = TestDb::new();
+        visit(
+            &db,
+            "v1",
+            Some("secret-partner.example"),
+            Some(("deal", "cpc")),
+        );
+        let segment =
+            filtered_scope("2024-01-01", "2024-02-01", "pages==/two").with_cut_events(true);
+        for dimension in [Dimension::ReferrerSource, Dimension::UtmSource] {
+            assert_eq!(
+                rows(&db, &segment, dimension),
+                [("(unknown)".to_string(), 1, 1)]
+            );
+        }
+        assert_eq!(rows(&db, &segment, Dimension::Channel)[0].0, "Direct");
+        // A segment that is a source covers the whole of its visits.
+        let source = filtered_scope(
+            "2024-01-01",
+            "2024-02-01",
+            "sources==secret-partner.example",
+        )
+        .with_cut_events(true);
+        assert_eq!(rows(&db, &source, Dimension::Page).len(), 3);
     }
 }

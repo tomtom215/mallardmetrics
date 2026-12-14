@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// A flush holds the exclusive tier lock, and every partition costs a scan of
 /// the hot table, a Parquet write, an fsync and a `DELETE`. With ingest open to
 /// any `d` value, one POST per fake site would otherwise turn a flush into
-/// thousands of file writes while every dashboard query waits (SI-08). The
+/// thousands of file writes while every dashboard query waits. The
 /// rows over the cap are not lost: they stay in the hot table, which is
 /// durable and visible through `events_all`, and the next flush takes the
 /// next batch.
@@ -41,7 +41,7 @@ const COMPACT_TMP_NAME: &str = "compact.parquet.tmp";
 ///
 /// The `.mN` infix is the compaction level. Files only ever merge with files of
 /// their own level, so a large merged file is never read again until enough
-/// large files exist to merge among themselves (F-07).
+/// large files exist to merge among themselves.
 #[derive(Clone)]
 pub struct ParquetStorage {
     base_dir: PathBuf,
@@ -113,7 +113,7 @@ fn sql_quote(value: &str) -> String {
 const GLOB_CHARS: &[char] = &['*', '?', '[', ']'];
 
 /// Check that a data directory can be embedded in a glob without changing what
-/// the glob matches (F-11).
+/// the glob matches.
 ///
 /// Only `'` is escaped when the path is interpolated into SQL, so a directory
 /// such as `/data/[prod]` would silently make `events_all` match nothing, or
@@ -153,7 +153,7 @@ fn sync_file(path: &Path) -> std::io::Result<()> {
 /// DuckDB's Parquet writer closes its file without an fsync, and a rename is
 /// only durable once its directory is synced, so after power loss a file could
 /// be present but short, or absent although the rows it replaced were already
-/// deleted (F-03). Directories cannot be opened for sync on Windows, where
+/// deleted. Directories cannot be opened for sync on Windows, where
 /// NTFS journals metadata anyway.
 fn sync_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
@@ -330,7 +330,7 @@ impl ParquetStorage {
     /// a full disk mid-write leaves a truncated file behind. `events_all` globs
     /// every `*.parquet`, so one truncated file would fail every later query.
     /// The staging name does not end in `.parquet`, which keeps a leftover out
-    /// of the glob. DuckDB closes the file without an fsync (F-03), so it is
+    /// of the glob. DuckDB closes the file without an fsync, so it is
     /// synced here before anything depends on it.
     fn stage_parquet(
         conn: &Connection,
@@ -339,7 +339,7 @@ impl ParquetStorage {
     ) -> Result<(), FlushError> {
         let _ = fs::remove_file(staging);
         let target = sql_quote(&staging.to_string_lossy());
-        // `COPY ... TO` cannot be parameterised (L1); the path is built from
+        // `COPY ... TO` cannot be parameterised; the path is built from
         // the configured data directory and validated site/date components.
         let copy_sql =
             format!("COPY ({select_sql}) TO '{target}' (FORMAT PARQUET, COMPRESSION ZSTD)");
@@ -562,7 +562,7 @@ impl ParquetStorage {
     /// - `*.parquet.del` is a compaction source that was moved out of the
     ///   glob. If the compaction's staging file is still present the swap did
     ///   not complete, so the sources are put back; otherwise the merged file
-    ///   is already published and the leftovers are deleted (F-01).
+    ///   is already published and the leftovers are deleted.
     ///
     /// `*.parquet.pending` files are left alone: they may be the only copy of
     /// flushed events and are handled by
@@ -649,7 +649,7 @@ impl ParquetStorage {
     ///
     /// The query view is refreshed if any file was written, even when a later
     /// partition fails: otherwise a view built while the cold tier was empty
-    /// would keep hiding partitions that had already left the hot table (F-04).
+    /// would keep hiding partitions that had already left the hot table.
     ///
     /// # Errors
     ///
@@ -729,7 +729,7 @@ impl ParquetStorage {
     ///
     /// The tier lock hides the gap between 2 and 3 from queries. The old order
     /// (publish, then delete) left a crash window in which every row was
-    /// counted twice until someone noticed (F-02).
+    /// counted twice until someone noticed.
     fn flush_partition(
         &self,
         conn: &Connection,
@@ -874,8 +874,7 @@ impl ParquetStorage {
     /// 3. fsync the directory, then unlink the `.del` files.
     ///
     /// If any step fails the earlier ones are undone, so a failure never costs
-    /// a row (F-01: the previous version deleted the merged file after some
-    /// sources were already gone). A crash is resolved by
+    /// a row. A crash is resolved by
     /// [`cleanup_temp_files`](Self::cleanup_temp_files).
     ///
     /// The merged file is sorted by `timestamp`, which gives the one column
@@ -1034,7 +1033,7 @@ impl ParquetStorage {
     /// Returns the number of partition directories removed. **The caller must
     /// then rebuild the view** (or use
     /// [`cleanup_old_partitions_and_refresh`](Self::cleanup_old_partitions_and_refresh)):
-    /// a view over a glob that now matches nothing fails every query (F-05).
+    /// a view over a glob that now matches nothing fails every query.
     ///
     /// Every partition is attempted even if one fails.
     ///
@@ -1119,7 +1118,7 @@ impl ParquetStorage {
     }
 
     /// Remove `site_id=*` directories that no longer contain any partition, so
-    /// the site stops being advertised and cleanup stops scanning it (F-10).
+    /// the site stops being advertised and cleanup stops scanning it.
     /// `remove_dir` refuses a non-empty directory, which is the safety check.
     fn remove_empty_site_dirs(&self) {
         for site in fs::read_dir(&self.base_dir).into_iter().flatten().flatten() {
@@ -1192,7 +1191,7 @@ impl ParquetStorage {
     ///
     /// Returns an error if `site_id` is not a safe path component, or if any
     /// partition could not be removed. An erasure that leaves files behind
-    /// must not look like success: the data is still on disk (F-09). Use
+    /// must not look like success: the data is still on disk. Use
     /// [`erase_partitions_report`](Self::erase_partitions_report) for the detail.
     pub fn erase_partitions(
         &self,
@@ -1222,7 +1221,7 @@ impl ParquetStorage {
     ///
     /// This is the input to [`scoped_events_sql`]: a request that names its
     /// site and dates can read just those files instead of re-expanding a glob
-    /// over every site and day (F-06). Costs one `read_dir` per day in range.
+    /// over every site and day. Costs one `read_dir` per day in range.
     /// Returns nothing for an unsafe `site_id`.
     ///
     /// [`scoped_events_sql`]: crate::storage::schema::scoped_events_sql
@@ -1744,7 +1743,7 @@ mod tests {
 ///
 /// These use file-backed databases and fresh connections for the "restart",
 /// because an in-memory fixture shares one catalog and hides exactly the
-/// two-tier inconsistencies under test (L28).
+/// two-tier inconsistencies under test.
 #[cfg(test)]
 mod safety_tests {
     use super::*;
@@ -1811,7 +1810,7 @@ mod safety_tests {
 
     const P: (&str, &str) = ("a.com", "2024-01-15");
 
-    // ---- F-02 / F-03: flush ordering and crash recovery -------------------
+    // ---- flush ordering and crash recovery -------------------
 
     #[test]
     fn test_crash_after_staging_is_recovered_without_duplicates() {
@@ -1995,7 +1994,7 @@ mod safety_tests {
         assert_eq!(names(&dir), ["0001.parquet"]);
     }
 
-    // ---- F-01 / F-07: compaction ------------------------------------------
+    // ---- compaction ------------------------------------------
 
     fn flush_n(conn: &Connection, storage: &ParquetStorage, hours: std::ops::Range<u32>) {
         for h in hours {
@@ -2168,7 +2167,7 @@ mod safety_tests {
 
     #[test]
     fn test_compaction_does_not_hold_the_tier_lock_while_merging() {
-        // F-07: the merge reads and rewrites the whole level. It must run with
+        // the merge reads and rewrites the whole level. It must run with
         // a reader holding the lock, and block only at the swap.
         let env = Env::new();
         let conn = env.open();
@@ -2250,7 +2249,7 @@ mod safety_tests {
         assert_eq!(names(&dir), ["0001.parquet", "0002.parquet.pending"]);
     }
 
-    // ---- F-04 / F-05 / F-11: the view -------------------------------------
+    // ---- the view -------------------------------------
 
     #[test]
     fn test_unmatched_glob_error_has_the_expected_text() {
@@ -2311,7 +2310,7 @@ mod safety_tests {
 
     #[test]
     fn test_partial_flush_failure_still_refreshes_the_view() {
-        // F-04: the view was built while the cold tier was empty. Partition A
+        // the view was built while the cold tier was empty. Partition A
         // is flushed (and deleted from the hot table), partition B then fails.
         // The old code skipped the rebuild on that error path, leaving A in
         // neither tier as far as queries could tell.
@@ -2424,7 +2423,7 @@ mod safety_tests {
         );
     }
 
-    // ---- F-09 / F-10: erasure and retention -------------------------------
+    // ---- erasure and retention -------------------------------
 
     #[test]
     fn test_erasure_does_not_report_success_when_a_partition_remains() {
@@ -2485,7 +2484,7 @@ mod safety_tests {
         assert!(storage.known_site_ids().is_empty());
     }
 
-    // ---- SI-08: bounded flush ---------------------------------------------
+    // ---- bounded flush ---------------------------------------------
 
     #[test]
     fn test_flush_is_capped_and_the_remainder_is_never_lost() {
@@ -2537,7 +2536,7 @@ mod safety_tests {
         assert_eq!(storage.flush_events_deferred(&conn).unwrap().flushed, 1);
     }
 
-    // ---- F-06: scoped reads ------------------------------------------------
+    // ---- scoped reads ------------------------------------------------
 
     #[test]
     fn test_scoped_source_returns_exactly_what_the_global_view_does() {
@@ -2708,7 +2707,7 @@ mod safety_tests {
 
     #[test]
     fn test_footer_cache_notices_a_replaced_file() {
-        // F-06: the footer cache must never serve a stale footer. Replace a
+        // the footer cache must never serve a stale footer. Replace a
         // cached file in place, with different content and size, and then
         // with different content of the same size.
         let env = Env::new();
@@ -2770,7 +2769,7 @@ mod safety_tests {
 
     #[test]
     fn test_hive_view_returns_exactly_what_the_plain_glob_does() {
-        // F-06: the view reads directory keys as hive columns for pruning. It
+        // the view reads directory keys as hive columns for pruning. It
         // must return the same rows, columns and values as the plain glob it
         // replaced, including compacted files and a hot tier.
         let env = Env::new();

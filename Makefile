@@ -1,49 +1,35 @@
-# Developer shortcuts. Every target is a thin wrapper over the commands in
-# CONTRIBUTING.md and DEVELOPMENT.md; nothing here is required to build.
-#
-#   make help
-#
-# Builds share one target directory so concurrent worktrees do not each compile
-# DuckDB: export CARGO_TARGET_DIR=$HOME/mallard-target (or similar) first.
-
+# Shortcuts for the commands in CONTRIBUTING.md. `cargo lint`, `tests`, `docs` and
+# `dev` are aliases from .cargo/config.toml that link a downloaded DuckDB instead
+# of compiling it.
 .DEFAULT_GOAL := help
-.PHONY: help check fmt lint test test-behavioral doc smoke run docker docker-smoke shellcheck seed
+.PHONY: help check test e2e run image seed
+
+BIN := $(or $(CARGO_TARGET_DIR),target)/debug/mallard-metrics
+LIB = $(dir $(shell find $(or $(CARGO_TARGET_DIR),target) -path '*duckdb-download*' -name 'libduckdb.*' 2>/dev/null | head -1))
 
 help: ## List the targets
-	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-16s %s\n", $$1, $$2}'
+	@grep -E '^[a-z0-9-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-8s %s\n", $$1, $$2}'
 
-check: fmt lint test doc ## Everything CI's Rust jobs run (the validation suite)
-
-fmt: ## Verify formatting
+check: ## Format, lints, API docs, shell scripts
 	cargo fmt -- --check
-
-lint: ## Clippy, warnings are errors
-	cargo clippy --locked --all-targets --all-features -- -D warnings
-
-test: ## All tests (behavioral ones skip when the extension cannot be downloaded)
-	cargo test --locked --all-targets
-
-test-behavioral: ## All tests, failing instead of skipping when the extension is missing
-	MALLARD_REQUIRE_BEHAVIORAL=1 cargo test --locked --all-targets
-
-doc: ## Rustdoc with warnings as errors
-	RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
-
-smoke: ## End-to-end checks against the real binary, extension required
-	cargo build --locked
-	MALLARD_REQUIRE_BEHAVIORAL=1 scripts/smoke-test.sh $${CARGO_TARGET_DIR:-target}/debug/mallard-metrics
-
-run: ## Run the server with a throwaway data directory
-	MALLARD_DATA_DIR=$${TMPDIR:-/tmp}/mallard-dev-data cargo run
-
-docker: ## Build the container image (compiles DuckDB: slow the first time)
-	docker build -t mallard-metrics:test .
-
-docker-smoke: docker ## Build the image and run it with the production restrictions
-	scripts/docker-smoke.sh mallard-metrics:test
-
-shellcheck: ## Lint the shell scripts
+	cargo lint -- -D warnings
+	RUSTDOCFLAGS="-D warnings" cargo docs
 	shellcheck scripts/*.sh deploy/*.sh
 
-seed: ## Write 30 days of synthetic events (needs: pip install duckdb)
-	python3 scripts/seed-demo-data.py
+test: ## Unit and integration tests; fails rather than skips without the extension or Node
+	MALLARD_REQUIRE_BEHAVIORAL=1 MALLARD_REQUIRE_NODE=1 cargo tests
+
+e2e: ## The real binary: smoke test, then a browser
+	cargo dev
+	LD_LIBRARY_PATH=$(LIB) MALLARD_REQUIRE_BEHAVIORAL=1 scripts/smoke-test.sh $(BIN)
+	cd tests/e2e && npm ci && npx playwright install chromium && LD_LIBRARY_PATH=$(LIB) npm test
+
+run: ## Run the server on ./data
+	cargo run --no-default-features --features prebuilt
+
+seed: ## Import 90 days of demo traffic into ./data (stop the server first)
+	scripts/demo-data.py | cargo run --no-default-features --features prebuilt -- import ga4-bigquery --site-id demo.example --file -
+
+image: ## Build the container image from source (compiles DuckDB)
+	docker build -t mallard-metrics:test .
+	scripts/docker-smoke.sh mallard-metrics:test

@@ -222,9 +222,14 @@ export function validateRange(start, end, today = todayUTC()) {
 
 /* ── Segment filters ────────────────────────────────────────────────────── */
 
+// The characters with a meaning in the filter syntax. The server does the same.
+const escapeValue = (value) => value.replace(/[%;=!]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+// Only those: a page path keeps its own %C3 and the like.
+const unescapeValue = (value) => value.replace(/%(25|3B|3D|21)/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+
 /** Render the active segment the way the API parses it. */
 export function serializeFilters(filters) {
-  return filters.map((f) => `${f.dimension}${f.negated ? '!=' : '=='}${f.value}`).join(';');
+  return filters.map((f) => `${f.dimension}${f.negated ? '!=' : '=='}${escapeValue(f.value)}`).join(';');
 }
 
 /**
@@ -241,7 +246,8 @@ export function parseFilters(text, allowed) {
   for (const part of text.split(';')) {
     const m = /^([a-z-]+)(==|!=)(.+)$/s.exec(part);
     if (!m) continue;
-    const [, dimension, op, value] = m;
+    const [, dimension, op, escaped] = m;
+    const value = unescapeValue(escaped);
     if (allowed && !allowed.has(dimension)) continue;
     if (value.length > 512) continue;
     if (out.some((f) => f.dimension === dimension)) continue;
@@ -340,4 +346,27 @@ export function niceMax(max) {
 export function axisTicks(top) {
   const steps = [4, 5, 2, 3, 1].find((c) => Number.isInteger(top / c)) ?? 1;
   return Array.from({ length: steps + 1 }, (_, i) => (top * i) / steps);
+}
+
+/* ── Time series ───────────────────────────────────────────────────────── */
+
+/** Drop the part of a series that has not happened yet, which would draw as a fall to zero. */
+export function untilNow(series, now = new Date()) {
+  const at = now.toISOString();
+  return series.filter(({ date }) => (hasTime(date) ? date.slice(0, 13) <= at.slice(0, 13).replace('T', ' ') : date <= at.slice(0, 10)));
+}
+
+/** Whether the last point covers a period that is not over, so it will still grow. */
+export function lastIsPartial(series, now = new Date()) {
+  if (series.length === 0) return false;
+  const last = series[series.length - 1].date;
+  const start = hasTime(last) ? new Date(`${last.slice(0, 10)}T${last.slice(11, 13)}:00:00Z`) : parseDate(last);
+  const length = hasTime(last) ? 3600000 : Math.max(1, stepDays(series)) * 86400000;
+  return start.getTime() + length > now.getTime();
+}
+
+/** Whole days between the first two points: 0 for hours, 7 for weeks. */
+export function stepDays(series) {
+  if (series.length < 2 || hasTime(series[0].date)) return 0;
+  return Math.round((parseDate(series[1].date) - parseDate(series[0].date)) / 86400000);
 }

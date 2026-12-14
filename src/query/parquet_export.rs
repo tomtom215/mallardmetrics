@@ -112,7 +112,7 @@ fn quote(text: &str) -> String {
     text.replace('\'', "''")
 }
 
-/// The `COPY` statement. `COPY` cannot take bound parameters (LESSONS L1), so
+/// The `COPY` statement. `COPY` cannot take bound parameters, so
 /// the three scope values are interpolated; they are refused unless they are
 /// plain (the site id is validated at the API boundary and the bounds are
 /// formatted dates), and quoted regardless.
@@ -223,27 +223,30 @@ pub fn new_export_path(data_dir: &Path) -> std::io::Result<std::path::PathBuf> {
 
 /// Data directories with an export in flight. One export per directory at a
 /// time bounds the disk an export can use to one file.
-static IN_FLIGHT: parking_lot::Mutex<Vec<std::path::PathBuf>> = parking_lot::Mutex::new(Vec::new());
+static IN_FLIGHT: parking_lot::Mutex<Vec<(std::path::PathBuf, &str)>> =
+    parking_lot::Mutex::new(Vec::new());
 
 /// The right to run the one export a data directory allows. Released on drop.
 #[derive(Debug)]
-pub struct ExportSlot(std::path::PathBuf);
+pub struct ExportSlot(std::path::PathBuf, &'static str);
 
 impl ExportSlot {
-    /// `None` when an export of `data_dir` is already running.
-    pub fn try_claim(data_dir: &Path) -> Option<Self> {
+    /// `None` when an export of this kind from `data_dir` is already running.
+    pub fn try_claim(data_dir: &Path, kind: &'static str) -> Option<Self> {
         let mut active = IN_FLIGHT.lock();
-        if active.iter().any(|d| d == data_dir) {
+        if active.iter().any(|(d, k)| d == data_dir && *k == kind) {
             return None;
         }
-        active.push(data_dir.to_path_buf());
-        Some(Self(data_dir.to_path_buf()))
+        active.push((data_dir.to_path_buf(), kind));
+        Some(Self(data_dir.to_path_buf(), kind))
     }
 }
 
 impl Drop for ExportSlot {
     fn drop(&mut self) {
-        IN_FLIGHT.lock().retain(|d| d != &self.0);
+        IN_FLIGHT
+            .lock()
+            .retain(|(d, k)| (d, k) != (&self.0, &self.1));
     }
 }
 
@@ -412,11 +415,12 @@ mod tests {
     #[test]
     fn one_export_per_data_directory() {
         let a = std::path::Path::new("/data/a");
-        let first = ExportSlot::try_claim(a).unwrap();
-        assert!(ExportSlot::try_claim(a).is_none());
-        assert!(ExportSlot::try_claim(std::path::Path::new("/data/b")).is_some());
+        let first = ExportSlot::try_claim(a, "raw").unwrap();
+        assert!(ExportSlot::try_claim(a, "raw").is_none());
+        assert!(ExportSlot::try_claim(a, "parquet").is_some());
+        assert!(ExportSlot::try_claim(std::path::Path::new("/data/b"), "raw").is_some());
         drop(first);
-        assert!(ExportSlot::try_claim(a).is_some());
+        assert!(ExportSlot::try_claim(a, "raw").is_some());
     }
 
     #[test]

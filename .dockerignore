@@ -38,6 +38,12 @@ Thumbs.db
 *.orig
 *.log
 
-# The Dockerfile pins the toolchain through the builder image's tag. Leaving
-# rust-toolchain.toml out stops rustup from downloading the musl target it lists.
+# The builder image's tag selects the toolchain; with this file present rustup
+# would download another.
 rust-toolchain.toml
+
+# Not needed to compile, so editing them keeps the build cached.
+dist/
+docs/
+tests/
+*.md

@@ -738,3 +738,22 @@ th.numeric { text-align: right; }
   .segment-menu { flex: 1 1 100%; margin-right: 0; }
   .segment-menu select { flex: 1 1 auto; max-width: none; }
 }
+
+.updated { align-self: center; margin-right: 0.75rem; font-size: 0.8125rem; white-space: nowrap; }
+
+.toolbar .field-end { flex-direction: row; align-items: center; }
+.chart-line-partial { stroke-dasharray: 2 5; opacity: 0.6; }
+
+.metrics-grid-overview { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+@media (max-width: 1000px) {
+  .metrics-grid-overview { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (max-width: 520px) {
+  .metrics-grid, .metrics-grid-overview { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .field-end { flex-wrap: wrap; }
+}
+
+/* Backgrounds are dropped in forced-colours mode, so a selected state needs a border. */
+@media (forced-colors: active) {
+  .seg-on, .tab-active { outline: 2px solid Highlight; outline-offset: -2px; }
+}

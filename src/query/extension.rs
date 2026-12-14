@@ -1,5 +1,5 @@
 //! Whether the `behavioral` extension is usable, across the whole connection
-//! pool, and getting it there when startup could not (S-11).
+//! pool, and getting it there when startup could not.
 //!
 //! Startup took the "loaded" flag from the writer alone, ignored the result of
 //! loading on each reader (`let _ = readers.for_each(..)`, which also stopped at
@@ -14,14 +14,11 @@
 //! operator what is wrong. [`retry_until_loaded`] keeps trying in the background
 //! until it is.
 //!
-//! Measured on the pinned DuckDB (1.5.6) and extension (0.10.0): `LOAD` on the
-//! writer also arms readers cloned from it
-//! (`tests::loading_on_the_writer_arms_cloned_readers`). The earlier comments
-//! that `LOAD` arms only the connection that ran it were not true of this build,
-//! so in practice a reader can only lack the extension when the writer does too.
-//! The per-connection check stays anyway: it costs one catalog query each, and
-//! the flag's meaning ("any connection can run a funnel") should not depend on
-//! an implementation detail that has already been misdescribed once.
+//! `LOAD` on the writer also arms readers cloned from it
+//! (`tests::loading_on_the_writer_arms_cloned_readers`), so in practice a
+//! reader lacks the extension only when the writer does too. The
+//! per-connection check stays: it costs one catalog query each, and the flag's
+//! meaning should not depend on that detail.
 
 use crate::ingest::handler::AppState;
 use crate::storage::ReaderPool;
@@ -280,7 +277,7 @@ mod tests {
 
     #[test]
     fn a_server_that_started_without_the_extension_gets_it_from_the_retry() {
-        // The S-11 failure: boot could not load the extension, so the flag is
+        // Boot could not load the extension, so the flag is
         // false and every funnel answers 503. One retry (the install that boot
         // could not do having become possible) must fix it with no restart.
         if !extension_available() {

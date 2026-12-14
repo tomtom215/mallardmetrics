@@ -29,13 +29,7 @@
 // figure definitions, a single offline banner, and that a repeat visit makes
 // no request for the dashboard's own files.
 //
-// Not part of CI, because it needs a browser. Run it before shipping a
-// dashboard change:
-//
-//   cargo build
-//   MALLARD_DATA_DIR=/tmp/mm-ui MALLARD_PORT=18333 target/debug/mallard-metrics &
-//   python3 scripts/seed-demo-data.py /tmp/mm-ui/mallard.duckdb   # then restart
-//   node scripts/check-dashboard-browser.mjs http://127.0.0.1:18333
+// Run by states.test.mjs, which starts the instances it needs.
 //
 // With --auth it also drives saved segments and share links end to end: create a
 // segment, apply it from the toolbar menu, make a link, open it in a fresh browser
@@ -48,13 +42,9 @@
 //   --nobeh=URL     an instance whose behavioral extension failed to load
 //   --gdpr=URL      an instance running with gdpr_mode (rounded timestamps)
 //   --auth=URL --password=PW   an instance with an admin password
-//
-// Requires Playwright and axe-core, resolved from the normal module path or
-// from NODE_PATH (ES modules ignore NODE_PATH, so it is searched here):
-//   npm i -g playwright axe-core && npx playwright install chromium
 
 import { createRequire } from 'node:module';
-import path from 'node:path';
+import { launch } from './server.mjs';
 
 const args = process.argv.slice(2);
 const flag = (name) => args.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3);
@@ -65,41 +55,13 @@ const GDPR = flag('gdpr');
 const AUTH = flag('auth');
 const PASSWORD = flag('password');
 
-function resolveModule(name) {
-  const dirs = [process.cwd(), ...(process.env.NODE_PATH ?? '').split(path.delimiter).filter(Boolean)];
-  for (const dir of dirs) {
-    try {
-      const base = dir.endsWith('node_modules') ? dir : path.join(dir, 'node_modules');
-      return createRequire(path.join(base, '_.js')).resolve(name);
-    } catch (e) {
-      /* try the next directory */
-    }
-  }
-  return null;
-}
-
-let chromium;
-try {
-  ({ chromium } = await import('playwright'));
-} catch {
-  const found = resolveModule('playwright');
-  if (found) ({ chromium } = createRequire(found)('playwright'));
-}
-if (!chromium) {
-  console.error('playwright is not installed. Install it with:\n  npm install -g playwright axe-core && npx playwright install chromium');
-  process.exit(2);
-}
-const axePath = resolveModule('axe-core/axe.min.js');
-if (!axePath) {
-  console.error('axe-core is not installed. Install it with:\n  npm install -g axe-core');
-  process.exit(2);
-}
+const axePath = createRequire(import.meta.url).resolve('axe-core/axe.min.js');
 
 const problems = [];
 const notes = [];
 const fail = (where, msg) => problems.push(`[${where}] ${msg}`);
 
-const browser = await chromium.launch();
+const browser = await launch();
 
 // A timeout or a thrown assertion halfway through is a failure too: report what
 // was found so far, then the error, instead of a bare stack trace.
@@ -446,7 +408,7 @@ const json = (status, body, headers = {}) => ({ status, contentType: 'applicatio
   await page.route('**/api/stats/main**', async (route) => {
     const res = await route.fetch();
     const body = await res.json();
-    Object.assign(body, { behavioral_available: false, sessions_unavailable_reason: 'timestamps_rounded', total_sessions: null, bounce_rate: null, avg_visit_duration_secs: null, views_per_visit: null });
+    Object.assign(body, { sessions_available: false, sessions_unavailable_reason: 'timestamps_rounded', total_sessions: null, bounce_rate: null, avg_visit_duration_secs: null, views_per_visit: null });
     await route.fulfill({ response: res, json: body });
   });
   await page.goto(BASE, { waitUntil: 'load' });
@@ -469,14 +431,10 @@ const json = (status, body, headers = {}) => ({ status, contentType: 'applicatio
 }
 
 {
-  // The cause comes from the response alone: a 503's `code` on a panel, and
-  // `sessions_unavailable_reason` on /main. An older server that sends
-  // neither gets the generic explanation, not a guess.
+  // The cause comes from the response alone: a 503's `code`.
   const cases = [
-    ['code-rounded', { behavioral_available: true }, { error: 'rounded', code: 'session_data_unavailable' }, /rounded to the hour/, /MALLARD_EXTENSION_DIR/],
-    ['code-extension', { behavioral_available: true }, { error: 'no extension', code: 'behavioral_unavailable' }, /Behavioral analytics is unavailable/, /rounded to the hour/],
-    ['reason-extension', { behavioral_available: false, sessions_unavailable_reason: 'extension_missing', total_sessions: null }, null, /MALLARD_EXTENSION_DIR/, /rounded to the hour/],
-    ['reason-absent', { behavioral_available: false, total_sessions: null }, null, /MALLARD_EXTENSION_DIR/, /rounded to the hour/],
+    ['code-rounded', { sessions_available: true }, { error: 'rounded', code: 'session_data_unavailable' }, /rounded to the hour/, /MALLARD_EXTENSION_DIR/],
+    ['code-extension', { sessions_available: true }, { error: 'no extension', code: 'behavioral_unavailable' }, /This report is unavailable on this server/, /rounded to the hour/],
   ];
   for (const [label, mainPatch, panel503, expected, forbidden] of cases) {
     const { ctx, page } = await newPage();
@@ -674,11 +632,12 @@ if (EMPTY) {
 if (NOBEH) {
   const { ctx, page } = await newPage();
   const where = 'no-behavioral';
-  watch(page, where);
+  // Not `watch`: the four reports answer 503 here, and should.
+  page.on('pageerror', (e) => fail(where, `page error: ${e.message}`));
   await page.goto(NOBEH, { waitUntil: 'load' });
   await loadEverything(page);
   const text = await page.locator('body').innerText();
-  if (!/Behavioral analytics is unavailable/.test(text)) fail(where, 'missing the behavioral-unavailable explanation');
+  if (!/This report is unavailable on this server/.test(text)) fail(where, 'missing the behavioral-unavailable explanation');
   if (/gdpr_mode/.test(text)) fail(where, 'a missing extension is reported as gdpr_mode');
   if (!/MALLARD_EXTENSION_DIR/.test(await page.locator('body').innerHTML())) fail(where, 'explanation does not say how to fix it');
   await assertCleanContent(page, where);
@@ -696,7 +655,7 @@ if (GDPR) {
   if (!/This report needs session data that gdpr_mode rounds away/.test(text)) fail(where, 'missing the gdpr_mode explanation');
   if ((await page.locator('.placeholder-error').count()) > 0) fail(where, 'gdpr_mode is presented as an error');
   if ((await page.locator('.placeholder-unavailable').count()) > 0) fail(where, 'gdpr_mode is presented with the missing-extension warning');
-  if (/Behavioral analytics is unavailable/.test(text)) fail(where, 'gdpr_mode is reported as a missing extension');
+  if (/This report is unavailable on this server/.test(text)) fail(where, 'gdpr_mode is reported as a missing extension');
   if (!(await page.locator('.metric-value').first().innerText()).match(/\d/)) fail(where, 'the headline figures are missing');
   if ((await page.locator('#retention .retention-table, #retention .placeholder:not(.placeholder-info)').count()) < 1) fail(where, 'weekly retention is not shown');
   // Entry pages are session-derived, so the tab explains instead of failing.

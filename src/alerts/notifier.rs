@@ -1,11 +1,13 @@
 //! Delivery: a bounded queue, one worker, bounded retries.
 //!
-//! A receiver that is down must not be able to grow this process. The queue
-//! holds at most `capacity` notifications; when it is full the *oldest* is
-//! discarded (and counted), because a newer message about the same alert
-//! supersedes it. One worker delivers one notification at a time, so a dead
-//! receiver costs at most `capacity * max_attempts * timeout` of background
-//! work, never a thread or a socket per message.
+//! There is one receiver, so when it cannot be reached nothing can be delivered:
+//! the worker keeps trying the first notification, with pauses that grow to a
+//! quarter of an hour, for up to a day. When the receiver answers, but with an
+//! error, the trouble may be that one message, so the others get their turn first.
+//! Meanwhile the queue holds what follows. A
+//! repeat of an alert replaces the queued one it repeats, and if the queue still
+//! fills, reports go before alerts. All of it is one task and at most one
+//! connection, however long the receiver is away.
 
 use super::client::{Client, DeliveryError};
 use super::metrics::AlertMetrics;
@@ -18,8 +20,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::{Notify, watch};
 
-/// Queue capacity in production.
-pub const QUEUE_CAPACITY: usize = 64;
+/// Smallest queue. It grows with the number of sites, since all their reports
+/// fall due at the same moment.
+pub const MIN_QUEUE_CAPACITY: usize = 64;
+
+/// How long a notification is kept for a receiver that cannot be reached.
+const GIVE_UP_AFTER: chrono::Duration = chrono::Duration::hours(24);
+/// Longest pause between rounds of attempts.
+const LONGEST_PAUSE: Duration = Duration::from_mins(15);
 
 /// How a notification is sent and re-sent.
 pub struct DeliveryPolicy {
@@ -32,6 +40,9 @@ pub struct DeliveryPolicy {
     pub backoff_base: Duration,
     /// Longest delay between attempts.
     pub backoff_cap: Duration,
+    /// Pause after a round of `max_attempts` failed; doubles each time, up to
+    /// a quarter of an hour.
+    pub round_pause: Duration,
 }
 
 /// The wait before retry number `attempt` (1 = after the first failure).
@@ -199,14 +210,25 @@ impl Notifier {
         }
         let depth = {
             let mut queue = self.inner.queue.lock();
-            if queue.len() >= self.inner.capacity
-                && let Some(old) = queue.pop_front()
+            if n.repeats
+                && let Some(same) = queue
+                    .iter_mut()
+                    .find(|q| q.alert_id.is_some() && q.alert_id == n.alert_id && q.kind == n.kind)
             {
-                self.inner.metrics.dropped(old.kind);
-                tracing::warn!(
-                    kind = old.kind.as_str(),
-                    "Webhook queue full; discarded the oldest notification"
-                );
+                *same = n;
+                return;
+            }
+            if queue.len() >= self.inner.capacity {
+                let expendable = queue
+                    .iter()
+                    .position(|q| q.kind == super::metrics::Kind::Report);
+                if let Some(old) = queue.remove(expendable.unwrap_or(0)) {
+                    self.inner.metrics.dropped(old.kind);
+                    tracing::warn!(
+                        kind = old.kind.as_str(),
+                        "Webhook queue full; discarded a notification"
+                    );
+                }
             }
             queue.push_back(n);
             queue.len()
@@ -248,8 +270,39 @@ impl Notifier {
         self.inner.closed.load(Ordering::Acquire)
     }
 
+    /// Put back a notification that could not be delivered.
+    ///
+    /// To the front when the receiver cannot be reached, since nothing else would
+    /// get through either. When it answered with an error, the trouble may be this
+    /// one message, so the others go first. An alert takes its own later messages
+    /// along: "resolved" must not arrive before "firing".
+    fn put_back(&self, n: Notification, others_first: bool) {
+        let depth = {
+            let mut queue = self.inner.queue.lock();
+            if self.is_closed() {
+                self.inner.metrics.dropped(n.kind);
+                return;
+            }
+            if others_first {
+                let same = |q: &Notification| q.alert_id.is_some() && q.alert_id == n.alert_id;
+                let (own, others): (Vec<_>, Vec<_>) = queue.drain(..).partition(same);
+                queue.extend(others);
+                queue.push_back(n);
+                queue.extend(own);
+            } else {
+                queue.push_front(n);
+            }
+            queue.len()
+        };
+        self.inner.metrics.set_queue_depth(depth);
+    }
+
     /// Run the delivery loop until [`Notifier::close`] and `closing` say stop.
     pub async fn run_worker(self, deliverer: Deliverer, mut closing: watch::Receiver<bool>) {
+        let first_pause = deliverer.policy.round_pause;
+        let mut pause = first_pause;
+        // How many messages in a row the receiver has answered with an error.
+        let mut refused = 0;
         loop {
             let next = loop {
                 if let Some(n) = self.pop() {
@@ -264,11 +317,34 @@ impl Notifier {
                 }
             };
             let Some(n) = next else { return };
-            // The outcome is already counted and logged by `deliver`.
-            let _ = deliverer.deliver(&n, &mut closing).await;
+            // Each round is counted and logged by `deliver`.
+            let Err(e) = deliverer.deliver(&n, &mut closing).await else {
+                pause = first_pause;
+                refused = 0;
+                continue;
+            };
             if self.is_closed() {
                 return;
             }
+            if !e.retryable() || deliverer.clock.now() - n.created > GIVE_UP_AFTER {
+                continue;
+            }
+            let answered = matches!(e, DeliveryError::Status(_));
+            self.put_back(n, answered);
+            if answered {
+                refused += 1;
+                if refused < self.len() {
+                    continue;
+                }
+                refused = 0;
+            }
+            tokio::select! {
+                () = tokio::time::sleep(pause) => {}
+                // A new message deserves a try if the receiver does answer.
+                () = self.inner.wake.notified(), if answered => {}
+                _ = closing.changed() => {}
+            }
+            pause = (pause * 2).min(LONGEST_PAUSE);
         }
     }
 }
@@ -307,16 +383,56 @@ mod tests {
     }
 
     #[test]
-    fn a_full_queue_discards_the_oldest_and_counts_it() {
+    fn a_full_queue_gives_up_reports_before_alerts_and_counts_them() {
         let metrics = Arc::new(AlertMetrics::default());
         let q = Notifier::new(2, Arc::clone(&metrics));
-        q.enqueue(note(Kind::Report));
         q.enqueue(note(Kind::Alert));
+        q.enqueue(note(Kind::Report));
         q.enqueue(note(Kind::Resolved));
         assert_eq!(q.len(), 2);
         assert_eq!(metrics.dropped_count(Kind::Report), 1);
-        assert_eq!(q.pop().unwrap().kind, Kind::Alert, "the oldest went");
+        assert_eq!(metrics.dropped_count(Kind::Alert), 0);
+        assert_eq!(q.pop().unwrap().kind, Kind::Alert);
         assert_eq!(q.pop().unwrap().kind, Kind::Resolved);
+    }
+
+    #[test]
+    fn a_repeat_replaces_the_queued_alert_it_repeats() {
+        let q = Notifier::new(4, Arc::default());
+        let alert = |id: &str, repeats: bool, text: &str| Notification {
+            alert_id: Some(id.to_string()),
+            repeats,
+            text: text.to_string(),
+            ..note(Kind::Alert)
+        };
+        q.enqueue(alert("a", false, "a, first"));
+        q.enqueue(alert("b", false, "b, first"));
+        q.enqueue(alert("a", true, "a, again"));
+        let texts: Vec<String> = std::iter::from_fn(|| q.pop()).map(|n| n.text).collect();
+        assert_eq!(texts, ["a, again", "b, first"]);
+    }
+
+    #[test]
+    fn a_refused_message_lets_the_others_pass_but_not_its_own_sequel() {
+        let q = Notifier::new(8, Arc::default());
+        let about = |id: &str, kind: Kind| Notification {
+            alert_id: Some(id.to_string()),
+            ..note(kind)
+        };
+        q.enqueue(about("a", Kind::Alert));
+        let refused = q.pop().unwrap();
+        q.enqueue(about("a", Kind::Resolved));
+        q.enqueue(about("b", Kind::Alert));
+        q.put_back(refused, true);
+        let order: Vec<_> = std::iter::from_fn(|| q.pop())
+            .map(|n| (n.alert_id.unwrap(), n.kind))
+            .collect();
+        let expected = [
+            ("b", Kind::Alert),
+            ("a", Kind::Alert),
+            ("a", Kind::Resolved),
+        ];
+        assert_eq!(order, expected.map(|(id, kind)| (id.to_string(), kind)));
     }
 
     #[test]

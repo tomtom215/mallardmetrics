@@ -71,7 +71,7 @@ done
 fail=0
 pass=0
 check() { # name expected-extended-regex actual
-  if printf '%s' "$3" | grep -Eq "$2"; then
+  if grep -Eq -- "$2" <<<"$3"; then
     pass=$((pass + 1))
   else
     echo "FAIL $1"
@@ -81,7 +81,7 @@ check() { # name expected-extended-regex actual
   fi
 }
 absent() { # name unwanted-extended-regex actual
-  if printf '%s' "$3" | grep -Eq "$2"; then
+  if grep -Eq -- "$2" <<<"$3"; then
     echo "FAIL $1"
     echo "     did not expect /$2/"
     echo "     got      $3"
@@ -103,8 +103,8 @@ check detailed        'behavioral_extension_loaded' "$(curl -sS "$BASE/health/de
 check metrics         'mallard_events_ingested_total' "$(curl -sS "$BASE/metrics")"
 check metrics_http    'mallard_http_requests_total\{status="2xx"\}' "$(curl -sS "$BASE/metrics")"
 check metrics_latency 'mallard_http_request_duration_seconds_bucket' "$(curl -sS "$BASE/metrics")"
-check tracker         'sendBeacon'                  "$(curl -sS "$BASE/mallard.js")"
-check tracker_alias   'sendBeacon'                  "$(curl -sS "$BASE/js/script.js")"
+check tracker         'window.mallard'                 "$(curl -sS "$BASE/mallard.js")"
+check tracker_alias   'window.mallard'                 "$(curl -sS "$BASE/js/script.js")"
 check extras_script   'window.mallard'              "$(curl -sS "$BASE/mallard-extras.js")"
 check extras_cors     'access-control-allow-origin: \*' "$(curl -sSI "$BASE/mallard-extras.js" | tr '[:upper:]' '[:lower:]')"
 check dashboard       '<div id="app">'              "$(curl -sS "$BASE/")"

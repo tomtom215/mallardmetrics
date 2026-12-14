@@ -20,8 +20,7 @@ pub enum ApiError {
     /// 503 — the request needs the `behavioral` extension, which is not loaded.
     ///
     /// Distinct from a 500: the deployment is healthy, the feature simply is
-    /// not available. Previously these requests returned `200` with an empty
-    /// body, so the dashboard showed "no data" for a site full of data.
+    /// not available.
     BehavioralUnavailable(String),
     /// 503 — the report needs exact event timestamps and this instance stores
     /// them rounded to the hour (`round_timestamps`, enabled by `gdpr_mode`).

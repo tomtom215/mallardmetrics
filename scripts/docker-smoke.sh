@@ -16,7 +16,8 @@
 #   3. the behavioral endpoints answer 200, not 503;
 #   4. after a restart on an internal network with no route to the internet
 #      (how docker-compose.production.yml runs it), the extension is loaded
-#      from the data volume and the events written earlier are still there.
+#      from the data volume, the events written earlier are still there, and the
+#      reports that need DuckDB's JSON functions work.
 #
 # Needs: docker, curl, outbound network for the first run (the extension is
 # downloaded from community-extensions.duckdb.org), and a Linux host: the
@@ -40,7 +41,7 @@ fi
 fail=0
 pass=0
 check() { # name expected-extended-regex actual
-  if printf '%s' "$3" | grep -Eq "$2"; then
+  if grep -Eq -- "$2" <<<"$3"; then
     pass=$((pass + 1))
   else
     echo "FAIL $1"
@@ -134,6 +135,7 @@ fi
 BASE="http://$(container_ip "${RUN_ID}-2"):8000"
 check offline_behavioral_loaded '"behavioral_extension_loaded":true' "$(curl_ip "$BASE/health/detailed")"
 check offline_sessions_200 '^200$' "$(code "$BASE/api/stats/sessions?$Q")"
+check offline_properties_200 '^200$' "$(code "$BASE/api/stats/properties?$Q")"
 check offline_data_survived '"unique_visitors":1' "$(curl_ip "$BASE/api/stats/main?$Q")"
 
 echo

@@ -4,11 +4,8 @@ use serde::{Deserialize, Serialize};
 
 /// Core metrics for a site over a time range.
 ///
-/// Fields that depend on the `behavioral` extension are `Option`: `None` means
-/// "could not be computed", which is meaningfully different from `0`. The
-/// previous release reported a flat `0.0` bounce rate and `0.0` visit duration
-/// whenever the extension was missing, which is indistinguishable from a site
-/// where every visitor bounces instantly.
+/// Session fields are `None` when they cannot be computed, which is not `0`: a
+/// bounce rate of zero is a claim about visitors.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CoreMetrics {
     /// Distinct `visitor_id` values in range.
@@ -28,7 +25,7 @@ pub struct CoreMetrics {
     /// per-session figure.
     pub views_per_visitor: f64,
 
-    /// Sessions derived by `sessionize`. Requires the behavioral extension.
+    /// Visits. See [`crate::query::sessions`].
     pub total_sessions: Option<u64>,
     /// Fraction of sessions that were a single pageview and nothing else, 0.0–1.0.
     pub bounce_rate: Option<f64>,
@@ -36,11 +33,10 @@ pub struct CoreMetrics {
     pub avg_visit_duration_secs: Option<f64>,
     /// Mean pageviews per session.
     pub views_per_visit: Option<f64>,
-    /// Whether session-derived fields above could be computed.
-    pub behavioral_available: bool,
-    /// Why they could not: `"timestamps_rounded"` (a privacy setting; the fix is
-    /// to turn `round_timestamps`/`gdpr_mode` off) or `"extension_missing"`
-    /// (the `behavioral` extension is not loaded). Absent when they could.
+    /// Whether the session fields above could be computed.
+    pub sessions_available: bool,
+    /// Why they could not: `"timestamps_rounded"`, a privacy setting
+    /// (`round_timestamps`, which `gdpr_mode` turns on). Absent when they could.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sessions_unavailable_reason: Option<String>,
 
@@ -68,8 +64,7 @@ pub struct ComparisonWindow {
     pub unique_visitors: u64,
     pub total_pageviews: u64,
     pub total_events: u64,
-    /// `None` when the behavioral extension could not compute it, exactly as
-    /// in [`CoreMetrics`].
+    /// `None` when it could not be computed, as in [`CoreMetrics`].
     pub total_sessions: Option<u64>,
     pub bounce_rate: Option<f64>,
     pub avg_visit_duration_secs: Option<f64>,
@@ -91,7 +86,7 @@ impl ComparisonWindow {
     }
 }
 
-/// Counts that do not need the behavioral extension.
+/// Counts that do not need sessions.
 struct BaseCounts {
     unique_visitors: u64,
     total_pageviews: u64,
@@ -108,12 +103,8 @@ struct SessionAggregates {
 
 /// Query all core metrics for a scope.
 ///
-/// Runs at most two statements: one scan for the plain counts and one
-/// `sessionize` pass for the session-derived figures. The previous
-/// implementation issued four independent full scans of `events_all` — the
-/// counts, the bounce rate, and the session metrics each re-read the range,
-/// and the session query ran twice because `/stats/main` and `/stats/sessions`
-/// both called it.
+/// One statement: sorting the events into sessions is most of the work, and every
+/// figure can be had from that one pass.
 ///
 /// Counts (`unique_visitors`, `total_pageviews`, `total_events`) are
 /// *event-level*: they count the events that match the scope's filters. The
@@ -123,23 +114,26 @@ struct SessionAggregates {
 ///
 /// # Errors
 ///
-/// Returns an error if the base counts cannot be read, or if the session pass
-/// fails for any reason other than the behavioral extension being absent. Only
-/// absence reports the session fields as `None`: an out-of-memory, an I/O
-/// error, a timeout or a bad Parquet file used to be reported the same way and
-/// the degraded body was then cached, so a transient failure read as "this
-/// deployment has no session data" for a whole TTL.
+/// Returns an error if the query fails.
 pub fn query_core_metrics(
     conn: &Connection,
     scope: &QueryScope,
 ) -> Result<CoreMetrics, duckdb::Error> {
-    let base = query_base_counts(conn, scope)?;
-    let sessions = match query_session_aggregates(conn, scope) {
-        Ok(aggregates) => Some(aggregates),
-        Err(e) if super::behavioral_loaded(conn) => return Err(e),
-        Err(_) => None,
-    };
-    Ok(assemble(&base, sessions.as_ref()))
+    let sql = session_aggregate_sql(
+        scope,
+        "COUNT(DISTINCT visitor_id) FILTER (WHERE matching_events >= 1),
+         COALESCE(SUM(matching_pageviews), 0)::UBIGINT,
+         COALESCE(SUM(matching_events), 0)::UBIGINT,",
+    );
+    let params = duckdb::params_from_iter(sessions::per_session_params(scope));
+    conn.prepare(&sql)?.query_row(params, |row| {
+        let base = BaseCounts {
+            unique_visitors: row.get(0)?,
+            total_pageviews: row.get(1)?,
+            total_events: row.get(2)?,
+        };
+        Ok(assemble(&base, Some(&SessionAggregates::read(row, 3)?)))
+    })
 }
 
 /// The same metrics without the session pass.
@@ -175,7 +169,7 @@ fn assemble(base: &BaseCounts, sessions: Option<&SessionAggregates>) -> CoreMetr
         bounce_rate: sessions.map(|s| s.bounce_rate),
         avg_visit_duration_secs: sessions.map(|s| s.avg_duration_secs),
         views_per_visit: sessions.map(|s| s.avg_pages),
-        behavioral_available: sessions.is_some(),
+        sessions_available: sessions.is_some(),
         // The caller knows why sessions were skipped; it fills this in.
         sessions_unavailable_reason: None,
         comparison: None,
@@ -202,43 +196,40 @@ fn query_base_counts(conn: &Connection, scope: &QueryScope) -> Result<BaseCounts
     })
 }
 
-/// Session count, bounce rate, mean duration and mean pages in one `sessionize` pass.
-fn query_session_aggregates(
-    conn: &Connection,
-    scope: &QueryScope,
-) -> Result<SessionAggregates, duckdb::Error> {
-    let sql = session_aggregate_sql(scope);
-    let mut stmt = conn.prepare(&sql)?;
-    stmt.query_row(
-        duckdb::params_from_iter(sessions::per_session_params(scope)),
-        |row| {
-            Ok(SessionAggregates {
-                total_sessions: row.get(0)?,
-                bounce_rate: row.get(1)?,
-                avg_duration_secs: row.get(2)?,
-                avg_pages: row.get(3)?,
-            })
-        },
-    )
-}
-
 /// SQL for the session aggregate pass. Split out so it can be unit-tested.
 ///
 /// A bounce is a counted session whose only interaction is its pageview: a
 /// custom event ends it, a background event from the extras script
 /// ([`sessions::PASSIVE_EVENTS`]) does not. The full set of definitions is in
 /// [`crate::query::sessions`].
-fn session_aggregate_sql(scope: &QueryScope) -> String {
+///
+/// `first` is any more aggregates over `per_visit` to select before these.
+fn session_aggregate_sql(scope: &QueryScope, first: &str) -> String {
     format!(
         "{cte}
-         SELECT COUNT(*),
-                COALESCE(COUNT(*) FILTER (WHERE interaction_count = 1 AND page_count = 1)::DOUBLE
-                         / NULLIF(COUNT(*), 0), 0.0),
-                COALESCE(AVG(duration_secs), 0.0),
-                COALESCE(AVG(page_count), 0.0)
-         FROM per_session",
-        cte = sessions::per_session_cte(scope)
+         SELECT {first}
+                COUNT(*) FILTER (WHERE {counted}),
+                COALESCE(COUNT(*) FILTER (WHERE {counted}
+                                            AND interaction_count = 1 AND page_count = 1)::DOUBLE
+                         / NULLIF(COUNT(*) FILTER (WHERE {counted}), 0), 0.0),
+                COALESCE(AVG(duration_secs) FILTER (WHERE {counted}), 0.0),
+                COALESCE(AVG(page_count) FILTER (WHERE {counted}), 0.0)
+         FROM per_visit",
+        cte = sessions::per_session_cte(scope),
+        counted = sessions::COUNTED,
     )
+}
+
+impl SessionAggregates {
+    /// The aggregates of [`session_aggregate_sql`], from column `at`.
+    fn read(row: &duckdb::Row<'_>, at: usize) -> Result<Self, duckdb::Error> {
+        Ok(Self {
+            total_sessions: row.get(at)?,
+            bounce_rate: row.get(at + 1)?,
+            avg_duration_secs: row.get(at + 2)?,
+            avg_pages: row.get(at + 3)?,
+        })
+    }
 }
 
 /// Session-level metrics, exposed on its own endpoint.
@@ -254,12 +245,15 @@ pub struct SessionMetrics {
 ///
 /// # Errors
 ///
-/// Returns an error when the behavioral extension is not loaded.
+/// Returns an error if the query fails.
 pub fn query_session_metrics(
     conn: &Connection,
     scope: &QueryScope,
 ) -> Result<SessionMetrics, duckdb::Error> {
-    let agg = query_session_aggregates(conn, scope)?;
+    let params = duckdb::params_from_iter(sessions::per_session_params(scope));
+    let agg = conn
+        .prepare(&session_aggregate_sql(scope, ""))?
+        .query_row(params, |row| SessionAggregates::read(row, 0))?;
     Ok(SessionMetrics {
         total_sessions: agg.total_sessions,
         avg_session_duration_secs: agg.avg_duration_secs,
@@ -317,21 +311,7 @@ mod tests {
     }
 
     #[test]
-    fn test_behavioral_fields_are_none_without_the_extension() {
-        // Reporting 0.0 was indistinguishable from "every visitor bounced".
-        let db = TestDb::new();
-        insert_pageview(&db.conn, "v1", "2024-01-15 10:00:00", "/");
-        let m = query_core_metrics(&db.conn, &scope("2024-01-01", "2024-02-01")).unwrap();
-        if !db.behavioral {
-            assert!(m.bounce_rate.is_none());
-            assert!(m.avg_visit_duration_secs.is_none());
-            assert!(m.total_sessions.is_none());
-            assert!(!m.behavioral_available);
-        }
-    }
-
-    #[test]
-    fn test_session_metrics_with_behavioral_extension() {
+    fn test_session_metrics() {
         let db = TestDb::new();
         if !db.require_behavioral("session metrics") {
             return;
@@ -343,7 +323,7 @@ mod tests {
         insert_pageview(&db.conn, "v2", "2024-01-15 11:00:00", "/");
 
         let m = query_core_metrics(&db.conn, &scope("2024-01-01", "2024-02-01")).unwrap();
-        assert!(m.behavioral_available);
+        assert!(m.sessions_available);
         assert_eq!(m.total_sessions, Some(2));
         assert_eq!(m.bounce_rate, Some(0.5));
         assert_eq!(m.views_per_visit, Some(1.5));
@@ -403,7 +383,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            chrome.behavioral_available,
+            chrome.sessions_available,
             "the filtered session pass failed and was silently reported as unavailable"
         );
         assert_eq!(chrome.total_sessions, Some(1));
@@ -463,7 +443,7 @@ mod tests {
 
     #[test]
     fn test_page_filter_keeps_whole_sessions_not_just_the_matching_events() {
-        // Regression (S-02): sessions were rebuilt from the filtered rows, so a
+        // Regression: sessions were rebuilt from the filtered rows, so a
         // two-page visit narrowed to its `/pricing` pageview looked like a
         // one-page visit and was reported as a bounce lasting 0 seconds.
         // Plausible and Matomo both treat a segment as "visits containing a
@@ -496,7 +476,7 @@ mod tests {
 
     #[test]
     fn test_a_pageview_plus_a_custom_event_is_not_a_bounce() {
-        // Regression (S-03): bounce was `pageviews = 1`, so a visitor who viewed
+        // Regression: bounce was `pageviews = 1`, so a visitor who viewed
         // one page and then clicked a tracked button bounced. Both Plausible
         // (an interactive event ends the bounce) and Matomo (events are
         // actions) count that visit as engaged.
@@ -592,7 +572,7 @@ mod tests {
 
     #[test]
     fn test_a_visit_with_no_pageview_is_not_a_session() {
-        // Regression (S-03): a custom event with no pageview in range (a
+        // Regression: a custom event with no pageview in range (a
         // script firing after the range began, a pageview that predates it)
         // counted as a session, diluting views-per-visit and the bounce rate.
         let db = TestDb::new();
@@ -629,8 +609,8 @@ mod tests {
 
     #[test]
     fn test_a_failing_session_pass_is_an_error_not_missing_data() {
-        // Regression (S-06): `query_session_aggregates(..).ok()` turned every
-        // failure into `behavioral_available: false`, and the degraded body was
+        // Regression: `query_session_aggregates(..).ok()` turned every
+        // failure into `sessions_available: false`, and the degraded body was
         // then cached. Subtracting an infinite timestamp is a genuine runtime
         // error that has nothing to do with the extension being absent.
         let db = TestDb::new();
@@ -688,14 +668,14 @@ mod tests {
             "2024-02-01",
             "30 minutes; DROP TABLE events",
         );
-        let sql = session_aggregate_sql(&scope);
+        let sql = session_aggregate_sql(&scope, "");
         assert!(sql.contains("INTERVAL '30 minutes'"));
         assert!(!sql.contains("DROP TABLE"));
     }
 
     #[test]
     fn test_session_sql_binds_scope_parameters() {
-        let sql = session_aggregate_sql(&scope("2024-01-01", "2024-02-01"));
+        let sql = session_aggregate_sql(&scope("2024-01-01", "2024-02-01"), "");
         assert_eq!(sql.matches('?').count(), 3);
         assert!(
             !sql.contains("test.com"),

@@ -1,163 +1,131 @@
 # Privacy and GDPR
 
-A task-oriented guide: what is stored, what a visitor ID is, what the privacy
-settings change, how erasure behaves, and what the bundled reverse proxy logs.
-It describes behaviour, not legal advice; the legal analysis and operator
-obligations are in
-[PRIVACY.md](https://github.com/tomtom215/mallardmetrics/blob/main/PRIVACY.md).
+What Mallard Metrics processes and stores, what the privacy settings cost you, and what
+remains your job. This is a description of the software, not legal advice. Whoever runs an
+instance is responsible for it under data-protection law.
 
 ## What is stored
 
-Per event, in the `events` table and the Parquet files
-([schema](data-management.md#schema)):
+Per event ([schema](data-management.md#schema)):
 
-| Stored | Notes |
+| Stored | Note |
 |---|---|
-| `site_id`, `hostname` | The `d` value you configured in the tracker. |
-| `timestamp` | UTC with sub-second precision (the hour with `round_timestamps`). |
-| `visitor_id` | A keyed hash, below. |
-| `event_name`, `pathname` | The path only. The query string and fragment are dropped, so a path like `/users/jane` **is** stored: keep personal data out of URL paths. |
-| `referrer`, `referrer_source` | The full referrer URL (the query and fragment too, unless `strip_referrer_query`), and a source name derived from its host. |
-| `utm_*` | Parsed from the page URL before it is discarded. |
-| `browser`, `os` and their versions | Parsed from the `User-Agent` and low-entropy Client Hints. The raw User-Agent string is **not** stored. |
-| `device_type`, `screen_size` | The viewport width (not the physical screen) and a class derived from it. |
-| `country_code`, `region`, `city` | Only with a GeoIP database, limited by `geoip_precision`. |
-| `props`, `revenue_*` | Whatever your code sends. Custom properties are free text: you decide what goes in. |
+| Site, time, event name | |
+| Path of the page | Not the query string. `/users/jane` is stored as it is: keep personal data out of paths. |
+| Referrer address | With its query string, unless `strip_referrer_query` is on |
+| `utm_*` tags | |
+| Browser, system, versions, device type, window width | Read from request headers. The full User-Agent is not stored. |
+| Country, region, city | Only with a location database |
+| Custom properties, revenue | Whatever your pages send |
+| Visitor ID | See below |
 
-**Never stored:** the IP address (it is hashed, used for GeoIP, the optional
-[datacenter filter](configuration.md#datacenter-traffic-filter) and the in-memory
-rate limiters, then dropped; it is not in the database, the Parquet files or the
-application log), cookies, the raw User-Agent, any browser storage value.
+**Not stored:** IP addresses, the full User-Agent, cookies. The address is held in memory
+while a request is answered, for the visitor ID, the location and the datacenter filter,
+and for some minutes as a key of the rate limits. It is never written to disk or to the
+log. Failed and successful **dashboard logins** log the first part of the address
+(`203.0.113.x`).
 
-The tracking script sets no cookies and writes nothing to browser storage. It
-**reads** exactly one `localStorage` key, `mallard_ignore`: setting it to `true`
-opts that browser out (for example your own). It sends nothing else about the
-browser than the fields above. The optional [extras script](extras.md) keeps
-those guarantees: it stores nothing, and its form event carries a form id or
-name, never field names or values.
+The tracking script sets no cookies and writes nothing to the browser. It reads one
+`localStorage` key, `mallard_ignore`, with which you can exclude your own browser.
 
-## What a visitor ID is
+Apart from webhooks you configure yourself, the server sends no data anywhere. It
+downloads the `behavioral` extension once.
+
+## The visitor ID
 
 ```
-salt       = HMAC-SHA256(key = MALLARD_SECRET, msg = "mallard-metrics/salt/v2" | period)
-visitor_id = HMAC-SHA256(key = salt,           msg = site_id | IP | User-Agent)
+salt       = HMAC-SHA256(MALLARD_SECRET, random bytes of the current period)
+visitor_id = HMAC-SHA256(salt, site | IP address | User-Agent)
 ```
 
-`period` is the number of days since 1970-01-01 divided by
-`visitor_salt_rotation_days` (rounded down), so periods are aligned to UTC
-midnight and identical across instances that share a secret.
+The random bytes are made at the first event of each period and kept in memory and in
+`data_dir/salt.json`. The next period overwrites them. They are in no backup.
 
-- It is **pseudonymous personal data** (GDPR Recital 26): whoever holds the secret
-  and a candidate IP and User-Agent can recompute it, so the secret is the
-  protection.
-- It is **scoped per site**: the same person on two sites of one instance has
-  two unrelated IDs.
-- It is **stable within a period** and unlinkable across periods.
-- Two people behind one NAT with the same browser share an ID; one person on two
-  browsers has two. Unique visitors are an estimate.
+- **Within a period** the same address and browser get the same ID on the same site.
+  Somebody with the secret, `salt.json`, an address and a User-Agent can compute it.
+- **After the period** nobody can, not even with the secret. (Recovering deleted bytes
+  from the disk, or from a copy of the whole disk made during the period, is the
+  exception.)
+- The same person has unrelated IDs on two sites of one instance.
+- Two people behind one address with the same browser share an ID.
 
-## Salt rotation
+The ID is **pseudonymous, not anonymous**. The GDPR applies to the stored events.
 
-`visitor_salt_rotation_days` (default `1`) decides how long an ID lives.
+### Salt rotation
 
-| Setting | Effect |
+`visitor_salt_rotation_days` is the length of a period. Periods begin at midnight UTC.
+
+| Days | Effect |
 |---|---|
-| `1` (default) | IDs change every UTC midnight. Most private. Unique visitors over a range count visitor-days; weekly retention reads zero past week 0; a visit across midnight is two visits. |
-| `7`, `30` | Cross-day analysis works for that long, at the cost of a longer-lived pseudonym. Record the decision in your privacy notice. Retention over *N* weeks needs `(N - 1) * 7`. |
-| Changing the value | Period boundaries move, so IDs change once at the switch; old and new data are not linkable. |
-
-**Changing `MALLARD_SECRET`** re-identifies every visitor from that moment: the
-same person gets a new ID, unique-visitor and retention figures across the change
-are not comparable, and funnels in progress at the moment of the change break.
-Old stored IDs remain valid hashes but can no longer be recomputed, which is also
-what makes a deliberate secret rotation a way to cut linkability to old data. The
-generated `data_dir/.secret` is persisted, so a restart does not rotate it;
-losing it (or restoring a backup without it) does.
+| `1` (default) | Most private. "Unique visitors" over a week counts a daily visitor seven times. Retention is 0 after the first week. A visit across midnight is two visits. |
+| `7`, `30` | People are recognised for that long, and can be linked to their address for that long. State it in your privacy notice. |
 
 ## GDPR mode
 
-`MALLARD_GDPR_MODE=true` is a preset that forces on:
+`gdpr_mode = true` turns on these, which can also be set one by one:
 
-| Flag | Effect |
+| Setting | Stored instead |
 |---|---|
-| `strip_referrer_query` | Referrers stored without `?query` and `#fragment`. |
-| `round_timestamps` | Time rounded down to the hour. |
-| `suppress_browser_version`, `suppress_os_version` | Names only. |
-| `suppress_screen_size` | No width and no device type. |
-| `geoip_precision` | At most `country`. |
+| `strip_referrer_query` | Referrers without query string and fragment |
+| `round_timestamps` | The hour |
+| `suppress_browser_version`, `suppress_os_version` | Names without versions |
+| `suppress_screen_size` | Neither window width nor device type |
+| `geoip_precision = "country"` | No region or city |
 
-It deliberately does **not** enable `suppress_visitor_id`, which removes unique
-visitors entirely.
+**What it costs.** With rounded times the order of events is lost. Visits, bounce rate,
+duration, entry and exit pages, funnels, sequences and flow are unavailable, and realtime
+covers the time since the hour began. If you need them, set the other four and leave
+`round_timestamps` off.
 
-**Analytical cost (verified).** Because time is rounded to the hour, events
-inside an hour cannot be ordered, so sessions, funnels, sequences, flow and the
-entry/exit page reports answer `503` (`session_data_unavailable`), and the session
-fields on `/api/stats/main` are `null`. Counts, breakdowns, time series, goals,
-revenue, properties and retention still work. If you need sessions, enable the
-individual flags instead and leave `round_timestamps` off. The server warns at
-startup when `gdpr_mode` is on and `retention_days` is 0.
+`suppress_visitor_id` is not included. It gives every event a random ID, so visitors can
+no longer be counted at all.
+
+These settings affect new events only. The server warns if `gdpr_mode` is on and
+`retention_days` is 0.
 
 ## Erasure
 
-`DELETE /api/gdpr/erase?site_id=...&start_date=...&end_date=...` (admin
-authentication, see the [API reference](api-reference/stats.md#delete-apigdprerase)).
+[`DELETE /api/gdpr/erase`](api-reference/stats.md#delete-apigdprerase) deletes one site's
+events for a range of days.
 
-- **Granularity is site plus inclusive date range.** There is no per-visitor
-  erasure: stored IDs are hashes that cannot be mapped to a person without the
-  original IP and User-Agent, so an individual's rows cannot be selected. Say so
-  in your privacy notice, and use `retention_days` for routine minimisation.
-- **Order.** Buffered events are flushed first so they cannot reappear after the
-  erasure; then the hot table and the Parquet partitions are cleared under the
-  exclusive tier lock (no report sees a half-erased state), the query view is
-  refreshed and that site's cached results are dropped.
-- **What gets removed.** Each `date=` directory is deleted with everything in it,
-  including `.pending`, `.del` and temporary files that can hold the same rows.
-- **Success.** `200` with `"status": "erased"`, `db_records_deleted` (hot-table
-  rows only, usually 0 or small) and `parquet_partitions_deleted`.
-- **Partial failure.** If a directory cannot be removed, the answer is `500` with
-  `"status": "partial"` and `failed_dates`. Those dates are **still on disk**;
-  the other dates were erased. Fix the cause and repeat the request, which is
-  idempotent. Treat anything other than `200 erased` as not done.
-- **Backups are not touched.** Snapshots made before the request still contain the
-  data. Expire them on your own schedule and record that in your procedure; if a
-  restore is ever needed, repeat the erasure afterwards.
+- It cannot delete **one person's** events: the IDs cannot be matched to a name. Say so in
+  your privacy notice.
+- Only the answer `200` with `"status": "erased"` means everything is gone. After
+  `"partial"`, repeat it.
+- It does not touch backups. Delete the ones that contain the data, or let them expire.
 
-## Imported data and exports
+For routine deletion set `retention_days`.
 
-- [Imported rows](importing-data.md) are stored under the same settings as live
-  ones (`gdpr_mode` and its parts), carry no IP address, user id or advertising
-  id, and get a visitor id that starts `imp:` and is a keyed hash of the
-  source's *session*, so one person's sessions stay unlinked. Erase them like any
-  other rows, by site and date range.
-- The [Parquet export](exporting-parquet.md) leaves `visitor_id` out for the
-  same reason the raw export does. It is written to `<data_dir>/exports` for the
-  length of the download and then deleted.
+## Logs
 
-## What the bundled Caddy logs
+The bundled Caddy configuration removes addresses, headers and query strings from its
+logs. Other proxies, a CDN and your hosting provider usually log addresses; that is yours
+to configure.
 
-`deploy/Caddyfile` removes everything that identifies a visitor from every
-logger, using a shared `privacy_log_format`:
+## Your obligations
 
-| Logged | Not logged |
-|---|---|
-| method, host, path, status, size, duration, timestamp | remote IP and port, client IP, **all request headers** (so no User-Agent, Cookie, Referer), TLS details, user ID, response headers |
-| the query string **replaced by** `?[redacted]` | the query string itself (the pixel tracker carries page URLs in it) |
+If you have visitors from the EU or EEA:
 
-Access logs go to stdout and the runtime/error log to stderr (also scrubbed, at
-`WARN`); Docker's `json-file` driver rotates them by size (20 MB x 5 for Caddy,
-50 MB x 7 for Mallard). There is no log file on the data volume and no
-time-based retention to forget. Delete the `log` block to log no requests at all.
+- IP addresses are personal data (Court of Justice of the EU, *Breyer*, C-582/14), also
+  when they are only held briefly.
+- You need a legal basis (GDPR Art. 6). For statistics about your own site that is often
+  legitimate interests (Art. 6(1)(f)), which requires a written balancing test. Consent is
+  the alternative.
+- You need a privacy notice (Art. 13) that says what is stored, why, for how long, and how
+  to object.
+- Analytics usually belongs in your record of processing (Art. 30).
+- Consent for storing or reading data on the device (ePrivacy Directive, Art. 5(3)): the
+  script stores nothing and reads one opt-out key. Whether that needs consent is judged
+  differently by national authorities. Ask a lawyer.
 
-This holds for the **bundled** Caddy only. Another proxy (nginx, a CDN, a load
-balancer) logs IPs by default; configure it the same way or document it as a
-processor of IP addresses. The Mallard process itself logs no visitor IP.
+Other laws, such as California's CCPA, also treat IP addresses and identifiers like the
+visitor ID as personal information.
 
 ## Checklist
 
-- [ ] Decide `visitor_salt_rotation_days` and record why.
-- [ ] Decide between `gdpr_mode` (no sessions) and individual flags.
-- [ ] Set `retention_days` to your retention period.
-- [ ] Keep personal data out of URL paths and custom properties.
-- [ ] Set `MALLARD_SECRET` explicitly, store it separately from backups.
-- [ ] Describe erasure by site and date, and backup retention, in the notice.
-- [ ] Confirm what any proxy or CDN in front of Mallard logs.
+- [ ] Choose `visitor_salt_rotation_days` and `retention_days`, and write down why.
+- [ ] Decide about `gdpr_mode` or its individual settings.
+- [ ] Keep personal data out of paths, referrers and custom properties.
+- [ ] Publish a privacy notice and document your legal basis.
+- [ ] Check what your proxy and hosting provider log.
+- [ ] Decide how long backups are kept.

@@ -16,8 +16,15 @@ pub struct Config {
     pub port: u16,
     #[serde(default = "default_data_dir")]
     pub data_dir: PathBuf,
+    /// How often buffered events are committed to the database, in milliseconds.
+    ///
+    /// A process killed outright loses at most this much, and reports lag by it.
+    #[serde(default = "default_commit_interval_ms")]
+    pub commit_interval_ms: u64,
+    /// Buffered events that trigger a commit ahead of the timer.
     #[serde(default = "default_flush_count")]
     pub flush_event_count: usize,
+    /// How often committed events are moved from the database to Parquet.
     #[serde(default = "default_flush_interval_secs")]
     pub flush_interval_secs: u64,
     /// Site IDs permitted to send events. Empty = accept any site ID.
@@ -82,11 +89,12 @@ pub struct Config {
     /// Maximum number of cached query results (0 = unlimited, default: 10000).
     #[serde(default = "default_cache_max_entries")]
     pub cache_max_entries: usize,
-    /// Maximum concurrent analytics queries (0 = unlimited, default: 10).
+    /// Maximum concurrent analytics queries. Never more than `read_connections`,
+    /// which is also what 0 means.
     #[serde(default = "default_max_concurrent_queries")]
     pub max_concurrent_queries: usize,
     /// Longest a request waits for a query slot before it gets `429`, in seconds
-    /// (default: 10). See [`Config::query_limits`] for how it relates to the
+    /// (default: 5). See [`Config::query_limits`] for how it relates to the
     /// request timeout.
     #[serde(default = "default_query_queue_wait_secs")]
     pub query_queue_wait_secs: u64,
@@ -164,9 +172,8 @@ pub struct Config {
     /// Compact a Parquet partition once it holds at least this many files.
     /// 0 disables compaction.
     ///
-    /// Each flush writes a new file, so a 60-second flush interval produces
-    /// ~1440 files per site per day. Scanning thousands of tiny files is the
-    /// dominant cost of every query on a long retention horizon.
+    /// Each flush writes a new file per site and day, and opening many small
+    /// files is the dominant cost of a query over a long range.
     #[serde(default = "default_compact_after_files")]
     pub compact_after_files: usize,
 
@@ -248,15 +255,8 @@ pub struct Config {
     // ── DuckDB runtime ───────────────────────────────────────────────────
     /// Directory DuckDB installs and loads community extensions from.
     ///
-    /// Defaults to `data_dir/extensions`. DuckDB's own default is
-    /// `$HOME/.duckdb/extensions`, which does not work in the shipped
-    /// container: the `FROM scratch` image sets no `HOME`, and the recommended
-    /// compose file runs with a read-only root filesystem. The `behavioral`
-    /// extension therefore failed to install, and every funnel, retention,
-    /// session, sequence and flow request answered 503 — on a deployment that
-    /// looked healthy in every other respect. Pointing it at the data volume,
-    /// which is writable by definition, makes the install work and puts the
-    /// downloaded extension somewhere an operator can find and back up.
+    /// Defaults to `data_dir/extensions`, on the data volume, rather than DuckDB's
+    /// own `$HOME/.duckdb`: a container may have no `HOME` and a read-only root.
     #[serde(default)]
     pub extension_directory: Option<PathBuf>,
 
@@ -299,8 +299,12 @@ const fn default_flush_count() -> usize {
     1000
 }
 
+const fn default_commit_interval_ms() -> u64 {
+    1000
+}
+
 const fn default_flush_interval_secs() -> u64 {
-    60
+    300
 }
 
 const fn default_filter_bots() -> bool {
@@ -397,6 +401,7 @@ impl Default for Config {
             host: default_host(),
             port: default_port(),
             data_dir: default_data_dir(),
+            commit_interval_ms: default_commit_interval_ms(),
             flush_event_count: default_flush_count(),
             flush_interval_secs: default_flush_interval_secs(),
             site_ids: Vec::new(),
@@ -608,6 +613,7 @@ impl Config {
         if let Ok(data_dir) = std::env::var("MALLARD_DATA_DIR") {
             config.data_dir = PathBuf::from(data_dir);
         }
+        parse_env_num!("MALLARD_COMMIT_INTERVAL_MS", config.commit_interval_ms, u64);
         parse_env_num!("MALLARD_FLUSH_COUNT", config.flush_event_count, usize);
         parse_env_num!("MALLARD_FLUSH_INTERVAL", config.flush_interval_secs, u64);
         // An empty value means "not set": compose files pass `${VAR:-}` through
@@ -638,9 +644,7 @@ impl Config {
                 config.dashboard_origin = Some(origin);
             }
         }
-        // Comma-separated allowlist; the previous release could only set this
-        // from TOML, which forced container deployments to mount a config file
-        // just to restrict ingestion.
+        // Comma-separated.
         if let Ok(sites) = std::env::var("MALLARD_SITE_IDS") {
             config.site_ids = sites
                 .split(',')
@@ -770,9 +774,7 @@ impl Config {
         self.suppress_screen_size = true;
 
         // Reduce anything more granular than "country" down to "country".
-        // "region" is MORE granular than "country" (it is country + subdivision),
-        // so it must be reduced too; an earlier version left it untouched on the
-        // mistaken belief that it was already stricter.
+        // "region" is more granular: it is a country plus a subdivision.
         if geoip_precision_rank(&self.geoip_precision).is_some_and(|rank| rank > 1) {
             self.geoip_precision = "country".to_string();
         }
@@ -840,17 +842,7 @@ impl Config {
     /// Returns a human-readable description of the first problem found.
     pub fn validate(&self) -> Result<(), String> {
         self.validate_access_controls()?;
-        if self.flush_event_count == 0 {
-            return Err(
-                "flush_event_count must be > 0; 0 would mean events never auto-flush".to_string(),
-            );
-        }
-        if self.flush_interval_secs == 0 {
-            return Err(
-                "flush_interval_secs must be > 0; 0 would spin the flush timer at maximum CPU"
-                    .to_string(),
-            );
-        }
+        self.validate_ingest()?;
         if self.session_ttl_secs == 0 {
             return Err(
                 "session_ttl_secs must be > 0; 0 would expire every session immediately"
@@ -871,13 +863,6 @@ impl Config {
         }
         self.validate_query_budgets()?;
         self.alerts.validate()?;
-        if self.max_buffered_events > 0 && self.max_buffered_events < self.flush_event_count {
-            return Err(format!(
-                "max_buffered_events ({}) must be >= flush_event_count ({}), \
-                 otherwise the buffer would drop events before a flush could ever trigger",
-                self.max_buffered_events, self.flush_event_count
-            ));
-        }
         if geoip_precision_rank(&self.geoip_precision).is_none() {
             return Err(format!(
                 "geoip_precision must be one of: city, region, country, none (got {:?})",
@@ -909,9 +894,8 @@ impl Config {
                 )
             })?;
         }
-        // An unparsable dashboard_origin previously fell back to "*", which
-        // tower-http rejects when combined with Allow-Credentials — turning a
-        // config typo into a panic on the first cross-origin request.
+        // Checked here because tower-http panics on the first cross-origin
+        // request when an unparsable origin meets Allow-Credentials.
         if let Some(origin) = &self.dashboard_origin {
             if !(origin.starts_with("http://") || origin.starts_with("https://")) {
                 return Err(format!(
@@ -946,6 +930,35 @@ impl Config {
                     "dashboard_origin is not a valid HTTP header value (got {origin:?})"
                 ));
             }
+        }
+        Ok(())
+    }
+
+    /// How events are buffered, committed and moved to Parquet.
+    fn validate_ingest(&self) -> Result<(), String> {
+        if self.flush_event_count == 0 {
+            return Err(
+                "flush_event_count must be > 0; 0 would commit on every request".to_string(),
+            );
+        }
+        if !(10..=60_000).contains(&self.commit_interval_ms) {
+            return Err(format!(
+                "commit_interval_ms must be between 10 and 60000 (got {})",
+                self.commit_interval_ms
+            ));
+        }
+        if self.flush_interval_secs == 0 {
+            return Err(
+                "flush_interval_secs must be > 0; 0 would spin the flush timer at maximum CPU"
+                    .to_string(),
+            );
+        }
+        if self.max_buffered_events > 0 && self.max_buffered_events < self.flush_event_count {
+            return Err(format!(
+                "max_buffered_events ({}) must be >= flush_event_count ({}), \
+                 otherwise the buffer would drop events before a commit could trigger",
+                self.max_buffered_events, self.flush_event_count
+            ));
         }
         Ok(())
     }
@@ -1112,7 +1125,8 @@ mod tests {
         assert_eq!(config.port, 8000);
         assert_eq!(config.data_dir, PathBuf::from("data"));
         assert_eq!(config.flush_event_count, 1000);
-        assert_eq!(config.flush_interval_secs, 60);
+        assert_eq!(config.flush_interval_secs, 300);
+        assert_eq!(config.commit_interval_ms, 1000);
         assert!(config.site_ids.is_empty());
         assert!(config.geoip_db_path.is_none());
         assert!(config.dashboard_origin.is_none());
@@ -1888,6 +1902,28 @@ visitor_salt_rotation_days = 30
                 .unwrap();
         assert_eq!(config.datacenter_asns, vec![16509, 24940]);
         assert!(config.asn_db_path.is_some());
+    }
+
+    #[test]
+    fn test_the_production_compose_file_passes_every_setting_through() {
+        // Compose hands the container only what it lists, so a setting left out
+        // does nothing in deploy/.env: GDPR mode stayed off that way.
+        let compose = include_str!("../deploy/docker-compose.production.yml");
+        let example = include_str!("../mallard-metrics.toml.example");
+        let names = |text: &str| -> std::collections::BTreeSet<String> {
+            text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .filter(|word| word.starts_with("MALLARD_") && !word.ends_with('_'))
+                .map(String::from)
+                .collect()
+        };
+        // The image sets this one.
+        let image = std::collections::BTreeSet::from(["MALLARD_EXTENSION_DIR".to_string()]);
+        let missing: Vec<_> = names(example)
+            .difference(&names(compose))
+            .filter(|name| !image.contains(*name))
+            .cloned()
+            .collect();
+        assert!(missing.is_empty(), "{missing:?}");
     }
 
     #[test]

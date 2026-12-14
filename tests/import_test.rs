@@ -213,8 +213,7 @@ async fn one_ga4_user_is_not_a_returning_visitor() {
     let (_, series) = get_json(&state, &format!("/api/stats/timeseries?{RANGE}")).await;
     let visitors: u64 = series
         .as_array()
-        .map(|a| a.iter().filter_map(|b| b["visitors"].as_u64()).sum())
-        .unwrap_or_default();
+        .map_or_default(|a| a.iter().filter_map(|b| b["visitors"].as_u64()).sum());
     assert_eq!(visitors, 3, "{series}");
 }
 

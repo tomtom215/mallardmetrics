@@ -36,6 +36,9 @@ services:
       # error instead of getting the whole process OOM-killed.
       - MALLARD_DUCKDB_MEMORY_LIMIT=${MALLARD_DUCKDB_MEMORY_LIMIT:-640MB}
       - MALLARD_DUCKDB_THREADS=${MALLARD_DUCKDB_THREADS:-2}
+      - MALLARD_SITE_IDS
+      - MALLARD_GDPR_MODE
+      - MALLARD_RATE_LIMIT_PER_IP
       - RUST_LOG=mallard_metrics=info
     restart: unless-stopped
 

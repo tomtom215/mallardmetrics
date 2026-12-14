@@ -68,8 +68,10 @@ struct Env {
 
 fn keys() -> ApiKeyStore {
     let keys = ApiKeyStore::default();
-    keys.add_key("admin", ADMIN_KEY, ApiKeyScope::Admin);
-    keys.add_key("reader", READONLY_KEY, ApiKeyScope::ReadOnly);
+    keys.try_add_key("admin", ADMIN_KEY, ApiKeyScope::Admin)
+        .unwrap();
+    keys.try_add_key("reader", READONLY_KEY, ApiKeyScope::ReadOnly)
+        .unwrap();
     keys
 }
 
@@ -217,11 +219,16 @@ async fn plain_link(env: &Env) -> (String, String) {
 
 /// A link restricted to the Chrome segment of `SITE`.
 async fn chrome_link(env: &Env) -> (String, String) {
+    segment_link(env, "browsers==Chrome").await
+}
+
+/// A link to `SITE` restricted to `filters`.
+async fn segment_link(env: &Env, filters: &str) -> (String, String) {
     let segment = admin(
         env,
         "POST",
         "/api/segments",
-        Some(serde_json::json!({"site_id": SITE, "name": "Chrome", "filters": "browsers==Chrome"})),
+        Some(serde_json::json!({"site_id": SITE, "name": "Chrome", "filters": filters})),
     )
     .await;
     assert_eq!(segment.status(), StatusCode::CREATED);
@@ -555,6 +562,68 @@ async fn test_the_segment_is_applied_to_every_report() {
 
     let (_, properties) = get(format!("properties?site_id={SITE}&period=30d")).await;
     assert!(properties.is_array());
+}
+
+#[tokio::test]
+async fn test_a_page_segment_does_not_show_where_the_visit_came_from() {
+    let env = env();
+    // In on a page outside the segment, then on to the one inside it.
+    for body in [
+        serde_json::json!({
+            "d": SITE, "n": "pageview",
+            "u": format!("https://{SITE}/private?utm_source=acme-merger&utm_campaign=secret-deal"),
+            "r": "https://wiki.acme.example/merger"
+        }),
+        serde_json::json!({"d": SITE, "n": "pageview", "u": format!("https://{SITE}/blog")}),
+    ] {
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/event")
+            .header("content-type", "application/json")
+            .header("user-agent", CHROME_UA)
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        assert_eq!(send(&env, request).await.status(), StatusCode::ACCEPTED);
+    }
+    env.state.buffer.flush().expect("flush");
+
+    // The site's owner sees it on every page of the visit...
+    let sources = "breakdown/utm-sources?period=30d&site_id=";
+    let own = admin(
+        &env,
+        "GET",
+        &format!("/api/stats/{sources}{SITE}&filters=pages%3D%3D%2Fblog"),
+        None,
+    )
+    .await;
+    assert_eq!(paths(&json(own).await), ["acme-merger"]);
+
+    // ...someone with a link to that one page does not.
+    let (_, token) = segment_link(&env, "pages==/blog").await;
+    for report in [
+        "breakdown/referrers?period=30d",
+        "breakdown/sources?period=30d",
+        "breakdown/utm-sources?period=30d",
+        "breakdown/utm-campaigns?period=30d",
+        "realtime?period=day",
+        "export?period=30d",
+    ] {
+        let uri = format!("/api/shared/stats/{report}&site_id={SITE}");
+        let response = viewer(&env, &token, &uri).await;
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(
+            status.is_success() || report.starts_with("export"),
+            "{report}: {status}"
+        );
+        assert!(
+            !body.contains("acme") && !body.contains("secret-deal"),
+            "{report}: {body}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -901,12 +970,7 @@ async fn test_all_links_share_a_global_limit() {
             ok += 1;
         }
     }
-    // The bucket also refills while the requests run, so the count is a band
-    // around the budget, not the budget exactly.
-    assert!(
-        (4..=6).contains(&ok),
-        "the global budget is spent across links: {ok} of 10"
-    );
+    assert_eq!(ok, 4, "the global budget is spent across links");
 }
 
 #[tokio::test]
@@ -1206,7 +1270,7 @@ async fn test_last_use_shows_in_the_listing() {
 #[tokio::test]
 async fn test_only_hashes_reach_the_disk_and_they_survive_a_restart() {
     let data = tempfile::tempdir().unwrap();
-    let env = env_with(state_builder().share(ShareState::load(data.path())));
+    let env = env_with(state_builder().share(ShareState::load(data.path()).unwrap()));
     seed(&env).await;
     let (id, token) = chrome_link(&env).await;
 
@@ -1232,7 +1296,7 @@ async fn test_only_hashes_reach_the_disk_and_they_survive_a_restart() {
 
     // A new process (a new state over the same directory) honours the link,
     // with its segment, without being told the token again.
-    let restarted = env_with(state_builder().share(ShareState::load(data.path())));
+    let restarted = env_with(state_builder().share(ShareState::load(data.path()).unwrap()));
     let pages = json(
         viewer(
             &restarted,
@@ -1258,7 +1322,7 @@ async fn test_only_hashes_reach_the_disk_and_they_survive_a_restart() {
         None,
     )
     .await;
-    let third = env_with(state_builder().share(ShareState::load(data.path())));
+    let third = env_with(state_builder().share(ShareState::load(data.path()).unwrap()));
     assert_eq!(
         viewer(&third, &token, "/api/shared/session").await.status(),
         StatusCode::UNAUTHORIZED
@@ -1268,11 +1332,11 @@ async fn test_only_hashes_reach_the_disk_and_they_survive_a_restart() {
 #[tokio::test]
 async fn test_a_corrupt_store_authorises_nothing_and_is_kept() {
     let data = tempfile::tempdir().unwrap();
-    let env = env_with(state_builder().share(ShareState::load(data.path())));
+    let env = env_with(state_builder().share(ShareState::load(data.path()).unwrap()));
     let (_, token) = plain_link(&env).await;
     std::fs::write(data.path().join("share_links.json"), b"{{ not json").unwrap();
 
-    let restarted = env_with(state_builder().share(ShareState::load(data.path())));
+    let restarted = env_with(state_builder().share(ShareState::load(data.path()).unwrap()));
     assert_eq!(
         viewer(&restarted, &token, "/api/shared/session")
             .await

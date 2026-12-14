@@ -110,7 +110,7 @@
 
   /* ---- Detect mdBook dark themes ---- */
   function isDarkTheme() {
-    var cls = document.body ? document.body.className : '';
+    var cls = document.documentElement.className;
     return /\b(coal|navy|ayu)\b/.test(cls);
   }
 

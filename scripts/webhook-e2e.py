@@ -11,10 +11,10 @@ operators will rely on:
      with a message that names the setting and does not echo the URL or secret,
      and the receiver sees no connection.
   3. A cloud-metadata URL is refused the same way.
-  4. With `--full`: the server really sends a `flush_stalled` alert from its
-     background task, signed, and sends nothing containing the secret to stderr.
+  4. A server that cannot load the `behavioral` extension says so on its own,
+     signed, and logs neither the secret nor the URL's token.
 
-Usage: scripts/webhook-e2e.py [path-to-binary] [--full]
+Usage: scripts/webhook-e2e.py [path-to-binary]
 """
 import hashlib
 import hmac
@@ -27,8 +27,7 @@ import tempfile
 import threading
 import time
 
-BIN = next((a for a in sys.argv[1:] if not a.startswith("--")), "target/debug/mallard-metrics")
-FULL = "--full" in sys.argv
+BIN = sys.argv[1] if len(sys.argv) > 1 else "target/debug/mallard-metrics"
 SECRET = "e2e-secret-0123456789abcdef"
 TOKEN = "TOKEN-ABC123-DO-NOT-LOG"
 FAILURES = []
@@ -123,45 +122,46 @@ check(r.returncode == 1 and "allow_private_webhook_targets" in r.stderr, "the me
 check(TOKEN not in r.stderr, "and not echoed")
 
 # 4. the running server sends a real alert
-if FULL:
-    Receiver.received.clear()
-    with tempfile.TemporaryDirectory() as data:
-        srv = subprocess.Popen(
-            [BIN],
-            env=env(
-                MALLARD_ALERTS_ALLOW_HTTP_WEBHOOK="true",
-                MALLARD_ALERTS_ALLOW_PRIVATE_WEBHOOK_TARGETS="true",
-                MALLARD_ALERTS_CHECK_INTERVAL_SECS="10",
-                MALLARD_ALERTS_FLUSH_STALLED_SECS="60",
-                MALLARD_FLUSH_INTERVAL="3600",  # the flush loop's first tick is immediate; see below
-                MALLARD_HOST="127.0.0.1",
-                MALLARD_PORT="18499",
-                MALLARD_DATA_DIR=data,
-                RUST_LOG="mallard_metrics=info",
-            ),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        try:
-            deadline = time.time() + 150
-            while time.time() < deadline and not any(b"flush_stalled" in b for _, _, b in Receiver.received):
-                time.sleep(2)
-        finally:
-            srv.terminate()
-            out, err = srv.communicate(timeout=30)
-            err = out + err  # tracing writes to stdout; either stream counts as 'the log'
-        stalled = [(h, b) for _, h, b in Receiver.received if b"flush_stalled" in b]
-        check(bool(stalled), "the server sent a flush_stalled alert on its own")
-        if stalled:
-            h, b = stalled[0]
-            check(verify(SECRET.encode(), h, b), "its signature verifies")
-            doc = json.loads(b)
-            check(doc["kind"] == "alert" and doc["alert"]["id"] == "flush_stalled", "alert id and kind")
-            check(doc["alert"]["severity"] == "critical" and "details" in doc["alert"], "severity and machine details")
-        check(SECRET not in err and TOKEN not in err, "the server's log contains neither secret nor URL token")
-        check("Webhook alerts enabled" in err, "startup log says alerts are enabled")
-        check(srv.returncode == 0, f"clean exit on SIGTERM (code {srv.returncode})")
+Receiver.received.clear()
+with tempfile.TemporaryDirectory() as data:
+    # Nowhere to install to, so the extension cannot load.
+    os.mkdir(os.path.join(data, "read-only"), 0o555)
+    srv = subprocess.Popen(
+        [BIN],
+        env=env(
+            MALLARD_ALERTS_ALLOW_HTTP_WEBHOOK="true",
+            MALLARD_ALERTS_ALLOW_PRIVATE_WEBHOOK_TARGETS="true",
+            MALLARD_ALERTS_CHECK_INTERVAL_SECS="10",
+            MALLARD_ALERTS_BEHAVIORAL_GRACE_SECS="0",
+            MALLARD_EXTENSION_DIR=os.path.join(data, "read-only"),
+            MALLARD_HOST="127.0.0.1",
+            MALLARD_PORT="18499",
+            MALLARD_DATA_DIR=data,
+            RUST_LOG="mallard_metrics=info",
+        ),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.time() + 60
+        while time.time() < deadline and not any(b"behavioral_extension_missing" in b for _, _, b in Receiver.received):
+            time.sleep(0.5)
+    finally:
+        srv.terminate()
+        out, err = srv.communicate(timeout=30)
+        err = out + err  # tracing writes to stdout; either stream counts as 'the log'
+    alerts = [(h, b) for _, h, b in Receiver.received if b"behavioral_extension_missing" in b]
+    check(bool(alerts), "the server sent the alert on its own")
+    if alerts:
+        h, b = alerts[0]
+        check(verify(SECRET.encode(), h, b), "its signature verifies")
+        doc = json.loads(b)
+        check(doc["kind"] == "alert" and doc["alert"]["id"] == "behavioral_extension_missing", "alert id and kind")
+        check(doc["alert"]["severity"] == "warning" and "details" in doc["alert"], "severity and machine details")
+    check(SECRET not in err and TOKEN not in err, "the server's log contains neither secret nor URL token")
+    check("Webhook alerts enabled" in err, "startup log says alerts are enabled")
+    check(srv.returncode == 0, f"clean exit on SIGTERM (code {srv.returncode})")
 
 print()
 print("FAILED" if FAILURES else "all checks passed")

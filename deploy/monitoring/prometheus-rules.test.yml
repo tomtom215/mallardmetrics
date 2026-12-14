@@ -48,8 +48,7 @@ tests:
             exp_annotations:
               summary: "The behavioral extension is not loaded on m:8000"
               description: >-
-                Funnels, retention, sessions, sequences and flow answer 503, and the
-                main stats silently omit bounce rate and visit duration. The
+                Funnels, retention, sequences and flow answer 503. The
                 usual causes are a musl-based image (the extension is not published
                 for musl), an unwritable extension directory, or an isolated network
                 that was never seeded: run `--install-extension` against the data
@@ -58,16 +57,16 @@ tests:
         alertname: MallardFlushFailing
         exp_alerts:
           - exp_labels:
-              severity: critical
+              severity: warning
               job: mallard-metrics
               instance: "m:8000"
             exp_annotations:
-              summary: "Mallard is failing to write events to disk"
+              summary: "Mallard cannot write Parquet files"
               description: >-
-                1 Parquet flush failure(s) in the last 15
-                minutes on m:8000. Events stay in memory and are lost
-                on restart. Check free space and ownership of the data directory
-                (it must be writable by uid 65532).
+                1 flush failure(s) in the last 15 minutes on
+                m:8000. Events are safe in the database and will be
+                moved when it works again. Check free space and ownership of the data
+                directory (it must be writable by uid 65532).
 
   - name: five-xx ratio needs both a share and a count
     interval: 1m
@@ -119,7 +118,7 @@ tests:
                 The periodic flush on stalled:8000 last succeeded more
                 than 10 minutes ago. A flush that finds nothing to write counts as
                 success, so this means the flush loop is failing or stuck, not that
-                traffic stopped. Buffered events are not yet durable.
+                traffic stopped. Events are in the database but not in Parquet.
 
   - name: webhook notifications failing
     interval: 1m

@@ -112,12 +112,8 @@ fn effective_modes(modes: &str) -> String {
 ///
 /// Returns one row per step with **cumulative** visitor counts: the number who
 /// reached at least that step. `window_funnel` returns the furthest step each
-/// visitor reached, so grouping by that value directly (as the previous release
-/// did) reports "visitors who stopped at exactly step N" while labelling it as
-/// the funnel. That inverts the shape of the report — a visitor who converted
-/// all the way through was not counted at step 1 at all — and the dashboard
-/// then normalised the bars against the largest of those counts, so the
-/// percentages were wrong too.
+/// visitor reached, so grouping by that value directly would count a visitor
+/// who converted only at the last step.
 ///
 /// Steps with no visitors are still returned, so the report always has one row
 /// per step rather than silently shortening.
@@ -575,7 +571,7 @@ mod tests {
 
     #[test]
     fn test_sql_does_not_join_steps_to_every_visitor() {
-        // Regression (S-07): the final SELECT was `step_numbers LEFT JOIN
+        // Regression: the final SELECT was `step_numbers LEFT JOIN
         // per_visitor ON TRUE`, a cross join that built steps x visitors rows.
         let sql = funnel_sql(&scope("2024-01-01", "2024-02-01"), "1 day", "", STEPS);
         assert!(!sql.contains("JOIN"), "{sql}");

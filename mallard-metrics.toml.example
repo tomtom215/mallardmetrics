@@ -17,8 +17,10 @@ data_dir = "data"              # MALLARD_DATA_DIR
 
 # ─── Ingestion ───────────────────────────────────────────────────────────────
 
-flush_event_count = 1000       # MALLARD_FLUSH_COUNT     — flush after N buffered events
-flush_interval_secs = 60       # MALLARD_FLUSH_INTERVAL  — and at least this often
+commit_interval_ms = 1000      # MALLARD_COMMIT_INTERVAL_MS — write accepted events to the
+                               # database this often; a crash loses at most this much
+flush_event_count = 1000       # MALLARD_FLUSH_COUNT     — or as soon as N are waiting
+flush_interval_secs = 300      # MALLARD_FLUSH_INTERVAL  — move the database's events to Parquet
 max_buffered_events = 100000   # MALLARD_MAX_BUFFERED_EVENTS — 0 = unbounded
 filter_bots = true             # MALLARD_FILTER_BOTS
 
@@ -71,9 +73,8 @@ retention_days = 0             # MALLARD_RETENTION_DAYS
 
 # Merge a partition's Parquet files once it holds at least this many. 0 disables.
 #
-# Each flush writes one file, so a 60-second interval produces ~1440 files per
-# site per day. Scanning thousands of small files is the dominant cost of every
-# query on a long retention horizon.
+# Each flush writes one file per site and day, and opening many small files is
+# the dominant cost of a query over a long range.
 compact_after_files = 24       # MALLARD_COMPACT_AFTER_FILES
 
 # Read-only DuckDB connections serving analytics queries. 0 or 1 shares the
@@ -196,7 +197,7 @@ geoip_precision = "city"       # MALLARD_GEOIP_PRECISION
 # read_only: true) and the non-root user's home is not on the data volume. The
 # image therefore sets HOME and this variable to /data, the one writable path.
 # That is what makes `INSTALL behavioral FROM community` succeed there — and
-# therefore what makes funnels, retention, sessions, sequences and flow answer
+# therefore what makes funnels, retention, sequences and flow answer
 # with data rather than 503.
 #
 # The extension exists only for glibc platforms (linux_amd64, linux_arm64,
@@ -263,7 +264,7 @@ geoip_precision = "city"       # MALLARD_GEOIP_PRECISION
 #   How long after start a missing behavioral extension is tolerated.
 # traffic_drop_percent = 50                   # MALLARD_ALERTS_TRAFFIC_DROP_PERCENT (0 = off)
 # traffic_rise_percent = 0                    # MALLARD_ALERTS_TRAFFIC_RISE_PERCENT (0 = off)
-# traffic_baseline_weeks = 4                  # MALLARD_ALERTS_TRAFFIC_BASELINE_WEEKS (1-12)
+# traffic_baseline_weeks = 4                  # MALLARD_ALERTS_TRAFFIC_BASELINE_WEEKS (2-12)
 # traffic_min_pageviews = 50                  # MALLARD_ALERTS_TRAFFIC_MIN_PAGEVIEWS
 #   A site whose baseline hour averages fewer pageviews than this is never
 #   judged, so quiet sites do not flap.

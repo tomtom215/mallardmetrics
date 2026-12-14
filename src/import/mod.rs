@@ -11,7 +11,7 @@
 //! DuckDB holds an exclusive lock on the database file while the server runs,
 //! so an importer is either a process that runs with the server **stopped**
 //! (this), or a request handler inside the running server. The endpoint would
-//! have to accept an unbounded upload under the 30 s request timeout and 1 MiB
+//! have to accept an unbounded upload under the 30 s request timeout and 64 KiB
 //! ingest body limit, hold the writer connection and the exclusive tier lock
 //! for the length of a multi-million-row flush (stalling every dashboard query
 //! and every ingest), and add an admin-scope write surface that can create
@@ -70,6 +70,10 @@ pub const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Errors listed individually; the rest are counted.
 pub const MAX_LISTED_ERRORS: usize = 20;
+
+/// Reasons for skipping counted one by one. They name event types, and a file
+/// can hold any number of those.
+const MAX_SKIP_REASONS: usize = 50;
 
 /// Rows appended to the staging table before DuckDB is told to flush them.
 const APPEND_CHUNK: usize = 50_000;
@@ -205,6 +209,16 @@ impl Report {
             self.last_timestamp = Some(ts);
         }
         self.days.insert(ts.date());
+    }
+
+    fn skip(&mut self, reason: String) {
+        let listed = self.skipped.len() < MAX_SKIP_REASONS || self.skipped.contains_key(&reason);
+        let reason = if listed {
+            reason
+        } else {
+            "other reasons".to_string()
+        };
+        *self.skipped.entry(reason).or_default() += 1;
     }
 
     fn reject(&mut self, line: u64, message: String) {
@@ -377,7 +391,7 @@ fn scan<R: BufRead>(
         };
         match parsed {
             Err(message) => report.reject(number, message),
-            Ok(Parsed::Skip(reason)) => *report.skipped.entry(reason).or_default() += 1,
+            Ok(Parsed::Skip(reason)) => report.skip(reason),
             Ok(Parsed::Event(event)) => {
                 report.note(&event);
                 sink(&event)?;
