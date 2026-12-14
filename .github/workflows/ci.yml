@@ -68,11 +68,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
-          tool: cargo-deny@0.22.3,actionlint@1.7.12
+          tool: cargo-deny@0.22.3
 
       # Everything that needs no compiler first: most failures are found in seconds.
       - run: cargo fmt --check
-      - run: actionlint
+      - run: docker run --rm -v "$PWD:/repo:ro" -w /repo rhysd/actionlint:1.7.12 -color
       - run: shellcheck scripts/*.sh deploy/*.sh
       - name: The Rust version is the same everywhere
         run: |
