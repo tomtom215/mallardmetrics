@@ -10,6 +10,17 @@ export function bucketLabel(date, spanDays, long, weekly = false) {
   return spanDays > 150 ? fmtMonth(date) : fmtDay(date);
 }
 
+/** "1 Jan to 31 Jan", from the comparison buckets a series carries, or null without any. */
+export function compareSpan(data) {
+  const withEarlier = data.filter((d) => d.comparison);
+  if (withEarlier.length === 0) return null;
+  const weekly = stepDays(data) === 7;
+  const spanDays = weekly ? data.length * 7 : data.length;
+  const from = bucketLabel(withEarlier[0].comparison.date, spanDays, true, weekly);
+  const to = bucketLabel(withEarlier[withEarlier.length - 1].comparison.date, spanDays, true, weekly);
+  return from === to ? from : `${from} to ${to}`;
+}
+
 /**
  * A line chart with a hover readout.
  *
@@ -54,10 +65,12 @@ export class TimeseriesChart extends Component {
     }
     const first = bucketLabel(data[0].date, spanDays, true, weekly);
     const last = bucketLabel(data[data.length - 1].date, spanDays, true, weekly);
+    const compared = compareSpan(data);
     return (
       `Visitors and pageviews from ${first} to ${last}, ${num(data.length)} points. ` +
       `${num(views)} pageviews in total. Peak: ${num(peak.visitors)} visitors on ` +
-      `${bucketLabel(peak.date, spanDays, true, weekly)}.`
+      `${bucketLabel(peak.date, spanDays, true, weekly)}.` +
+      (compared ? ` Fainter lines show the same figures from ${compared}.` : '')
     );
   }
 
@@ -72,13 +85,21 @@ export class TimeseriesChart extends Component {
     const cw = W - PAD.left - PAD.right;
     const ch = H - PAD.top - PAD.bottom;
 
-    const top = niceMax(Math.max(1, ...data.map((d) => Math.max(d.visitors, d.pageviews))));
+    const compared = data.some((d) => d.comparison);
+    const top = niceMax(Math.max(1, ...data.map((d) => Math.max(d.visitors, d.pageviews, d.comparison?.visitors || 0, d.comparison?.pageviews || 0))));
     const ticks = axisTicks(top);
     const xAt = (i) => (data.length > 1 ? PAD.left + (i * cw) / (data.length - 1) : PAD.left + cw / 2);
     const yAt = (v) => PAD.top + ch - (v / top) * ch;
 
     const at = (key, i) => `${xAt(i).toFixed(1)},${yAt(data[i][key]).toFixed(1)}`;
     const line = (key, from = 0, to = data.length) => data.slice(from, to).map((_, i) => at(key, from + i)).join(' ');
+    // The earlier window stops where the current one has got to, so its line
+    // covers only the points that have a counterpart.
+    const earlier = (key) => {
+      const points = [];
+      for (let i = 0; i < data.length && data[i].comparison; i++) points.push(`${xAt(i).toFixed(1)},${yAt(data[i].comparison[key]).toFixed(1)}`);
+      return points.join(' ');
+    };
     // The period in progress is drawn faintly: its total is still growing, and
     // as a solid line it reads as a collapse.
     const solid = data.length > 1 && lastIsPartial(data) ? data.length - 1 : data.length;
@@ -134,6 +155,11 @@ export class TimeseriesChart extends Component {
               `,
             )}
             <polygon class="chart-area" points=${area('pageviews')} />
+            ${compared &&
+            html`
+              <polyline class="chart-line chart-line-pageviews chart-line-compare" points=${earlier('pageviews')} />
+              <polyline class="chart-line chart-line-visitors chart-line-compare" points=${earlier('visitors')} />
+            `}
             <polyline class="chart-line chart-line-pageviews" points=${line('pageviews', 0, solid)} />
             <polyline class="chart-line chart-line-visitors" points=${line('visitors', 0, solid)} />
             ${solid < data.length &&
@@ -165,10 +191,11 @@ export class TimeseriesChart extends Component {
           <div class="chart-legend" aria-hidden="true">
             <span class="legend-item"><span class="legend-swatch swatch-visitors"></span> Visitors</span>
             <span class="legend-item"><span class="legend-swatch swatch-pageviews"></span> Pageviews</span>
+            ${compared && html`<span class="legend-item"><span class="legend-swatch swatch-compare"></span> Earlier period</span>`}
           </div>
           <div class="chart-readout" aria-live=${this.state.keyed ? 'polite' : 'off'}>
             ${point
-              ? html`<strong>${bucketLabel(point.date, spanDays, true, weekly)}</strong> · ${num(point.visitors)} visitors · ${num(point.pageviews)} pageviews${hover >= solid ? ' so far' : ''}`
+              ? html`<strong>${bucketLabel(point.date, spanDays, true, weekly)}</strong> · ${num(point.visitors)} visitors · ${num(point.pageviews)} pageviews${hover >= solid ? ' so far' : ''}${point.comparison ? html`<span class="muted"> · ${bucketLabel(point.comparison.date, spanDays, true, weekly)}: ${num(point.comparison.visitors)} visitors · ${num(point.comparison.pageviews)} pageviews</span>` : ''}`
               : html`<span class="muted">Hover, touch or focus the chart to read a point</span>`}
           </div>
           <button
@@ -186,10 +213,10 @@ export class TimeseriesChart extends Component {
           <div class="table-scroll chart-table" tabindex="0" role="region" aria-label="Chart data as a table">
             <table class="data-table">
               <caption class="sr-only">Visitors and pageviews per point in the chart</caption>
-              <thead><tr><th scope="col">Date</th><th scope="col" class="numeric">Visitors</th><th scope="col" class="numeric">Pageviews</th></tr></thead>
+              <thead><tr><th scope="col">Date</th><th scope="col" class="numeric">Visitors</th><th scope="col" class="numeric">Pageviews</th>${compared && html`<th scope="col">Earlier</th><th scope="col" class="numeric">Visitors</th><th scope="col" class="numeric">Pageviews</th>`}</tr></thead>
               <tbody>
                 ${data.map(
-                  (d) => html`<tr><td>${bucketLabel(d.date, spanDays, true, weekly)}</td><td class="numeric">${num(d.visitors)}</td><td class="numeric">${num(d.pageviews)}</td></tr>`,
+                  (d) => html`<tr><td>${bucketLabel(d.date, spanDays, true, weekly)}</td><td class="numeric">${num(d.visitors)}</td><td class="numeric">${num(d.pageviews)}</td>${compared && (d.comparison ? html`<td>${bucketLabel(d.comparison.date, spanDays, true, weekly)}</td><td class="numeric">${num(d.comparison.visitors)}</td><td class="numeric">${num(d.comparison.pageviews)}</td>` : html`<td colspan="3" class="muted">not yet</td>`)}</tr>`,
                 )}
               </tbody>
             </table>

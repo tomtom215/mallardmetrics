@@ -8,6 +8,37 @@ pub struct TimeBucket {
     pub date: String,
     pub visitors: u64,
     pub pageviews: u64,
+    /// The same bucket of the window this series is compared against, when a
+    /// comparison was asked for and that window has got that far.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparison: Option<ComparedBucket>,
+}
+
+/// One bucket of the earlier window: the same length of time, shifted back by
+/// the distance between the two windows. Its `date` is the start of that time.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ComparedBucket {
+    pub date: String,
+    pub visitors: u64,
+    pub pageviews: u64,
+}
+
+/// Attach the earlier window's series to the current one, bucket for bucket.
+///
+/// Both come from [`query_timeseries_shifted`] with the same granularity, so
+/// bucket `k` of each covers the same stretch of time, `shift` days apart. The
+/// earlier series may be shorter, when the current window is still in progress
+/// and the earlier one was cut at the same time of day; later buckets then
+/// carry no comparison rather than a false zero.
+pub fn with_comparison(mut current: Vec<TimeBucket>, earlier: Vec<TimeBucket>) -> Vec<TimeBucket> {
+    for (bucket, before) in current.iter_mut().zip(earlier) {
+        bucket.comparison = Some(ComparedBucket {
+            date: before.date,
+            visitors: before.visitors,
+            pageviews: before.pageviews,
+        });
+    }
+    current
 }
 
 /// Bucket size for a time series.
@@ -77,7 +108,28 @@ pub fn query_timeseries(
     scope: &QueryScope,
     granularity: Granularity,
 ) -> Result<Vec<TimeBucket>, duckdb::Error> {
-    let sql = timeseries_sql(granularity, scope);
+    query_timeseries_shifted(conn, scope, granularity, 0)
+}
+
+/// [`query_timeseries`] for the window a report is compared against.
+///
+/// `shift_days` is how far that window lies before the one it is compared
+/// with. Its events are moved forward by that much before they are put into
+/// buckets, so the buckets are those of the current window: the same
+/// boundaries, the same count, however the two windows fall against calendar
+/// weeks. Each bucket's `date` is then moved back again, so it names the time
+/// the figures are really from. With `0` this is the plain series.
+///
+/// # Errors
+///
+/// Returns an error if the query fails.
+pub fn query_timeseries_shifted(
+    conn: &Connection,
+    scope: &QueryScope,
+    granularity: Granularity,
+    shift_days: i64,
+) -> Result<Vec<TimeBucket>, duckdb::Error> {
+    let sql = timeseries_sql(granularity, scope, shift_days);
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt
         .query_map(duckdb::params_from_iter(timeseries_params(scope)), |row| {
@@ -85,6 +137,7 @@ pub fn query_timeseries(
                 date: row.get(0)?,
                 visitors: row.get(1)?,
                 pageviews: row.get(2)?,
+                comparison: None,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -92,13 +145,19 @@ pub fn query_timeseries(
 }
 
 /// SQL for the gap-filled time series. Split out so it can be unit-tested.
-fn timeseries_sql(granularity: Granularity, scope: &QueryScope) -> String {
+///
+/// `shift_days` is interpolated: it is computed from two validated dates, never
+/// taken from a request as text.
+fn timeseries_sql(granularity: Granularity, scope: &QueryScope, shift_days: i64) -> String {
     let filters = scope.filter_clause();
     let trunc = granularity.trunc_unit();
     let fmt = granularity.format_str();
     let step = granularity.step_interval();
     let max_buckets = granularity.max_buckets();
     let events = scope.events();
+    // The range test stays on the bare column, so DuckDB can still skip files
+    // and row groups by their statistics; only the bucketing is shifted.
+    let shift = format!("INTERVAL '{shift_days} days'");
 
     // The spine is generated from the requested bounds so that empty buckets
     // still appear. `end` is exclusive, so one microsecond is subtracted before
@@ -110,14 +169,14 @@ fn timeseries_sql(granularity: Granularity, scope: &QueryScope) -> String {
          ),
          spine AS (
              SELECT UNNEST(generate_series(
-                 DATE_TRUNC('{trunc}', (SELECT lo FROM bounds)),
-                 (SELECT hi FROM bounds) - INTERVAL '1 microsecond',
+                 DATE_TRUNC('{trunc}', (SELECT lo FROM bounds) + {shift}),
+                 (SELECT hi FROM bounds) + {shift} - INTERVAL '1 microsecond',
                  INTERVAL '{step}'
              )) AS bucket_ts
              LIMIT {max_buckets}
          ),
          agg AS (
-             SELECT DATE_TRUNC('{trunc}', timestamp) AS bucket_ts,
+             SELECT DATE_TRUNC('{trunc}', timestamp + {shift}) AS bucket_ts,
                     COUNT(DISTINCT visitor_id) AS visitors,
                     COUNT(*) FILTER (WHERE event_name = 'pageview') AS pageviews
              FROM {events}
@@ -126,7 +185,7 @@ fn timeseries_sql(granularity: Granularity, scope: &QueryScope) -> String {
                AND timestamp <  (SELECT hi FROM bounds){filters}
              GROUP BY 1
          )
-         SELECT STRFTIME(spine.bucket_ts, '{fmt}'),
+         SELECT STRFTIME(spine.bucket_ts - {shift}, '{fmt}'),
                 COALESCE(agg.visitors, 0),
                 COALESCE(agg.pageviews, 0)
          FROM spine LEFT JOIN agg ON agg.bucket_ts = spine.bucket_ts
@@ -294,8 +353,76 @@ mod tests {
     }
 
     #[test]
+    fn test_a_shifted_series_has_the_current_windows_buckets() {
+        // Eight days compared with the eight before: 8 is not a multiple of 7,
+        // so calendar weeks fall differently in the two windows. The earlier
+        // series must still have exactly the current one's buckets, each
+        // covering the same seven days shifted back by eight.
+        let db = TestDb::new();
+        insert_pageview(&db.conn, "v1", "2024-01-07 10:00:00", "/"); // a Sunday
+        insert_pageview(&db.conn, "v2", "2024-01-10 10:00:00", "/");
+        let current = run(
+            &db.conn,
+            &scope("2024-01-15", "2024-01-23"),
+            Granularity::Week,
+        );
+        let earlier = query_timeseries_shifted(
+            &db.conn,
+            &scope("2024-01-07", "2024-01-15"),
+            Granularity::Week,
+            8,
+        )
+        .unwrap();
+        assert_eq!(current.len(), 2, "Mon 15 to Sun 21, then Mon 22");
+        assert_eq!(earlier.len(), current.len());
+        // Bucket 1 of the current window is 2024-01-15 to 01-21; its
+        // counterpart is 2024-01-07 to 01-13 and holds both events.
+        assert_eq!(earlier[0].date, "2024-01-07");
+        assert_eq!(earlier[0].visitors, 2);
+        assert_eq!(earlier[1].date, "2024-01-14");
+        assert_eq!(earlier[1].visitors, 0);
+    }
+
+    #[test]
+    fn test_a_zero_shift_is_the_plain_series() {
+        let db = TestDb::new();
+        insert_pageview(&db.conn, "v1", "2024-01-15 10:00:00", "/");
+        let s = scope("2024-01-14", "2024-01-17");
+        assert_eq!(
+            query_timeseries_shifted(&db.conn, &s, Granularity::Day, 0).unwrap(),
+            run(&db.conn, &s, Granularity::Day)
+        );
+    }
+
+    #[test]
+    fn test_comparison_is_attached_by_position_and_never_invented() {
+        let bucket = |date: &str, visitors: u64| TimeBucket {
+            date: date.to_string(),
+            visitors,
+            pageviews: visitors,
+            comparison: None,
+        };
+        let merged = with_comparison(
+            vec![bucket("2024-02-01", 5), bucket("2024-02-02", 6)],
+            vec![bucket("2024-01-01", 3)],
+        );
+        assert_eq!(
+            merged[0].comparison,
+            Some(ComparedBucket {
+                date: "2024-01-01".to_string(),
+                visitors: 3,
+                pageviews: 3
+            })
+        );
+        assert_eq!(
+            merged[1].comparison, None,
+            "the earlier window stopped here"
+        );
+    }
+
+    #[test]
     fn test_sql_uses_only_bound_parameters() {
-        let sql = timeseries_sql(Granularity::Day, &scope("2024-01-01", "2024-02-01"));
+        let sql = timeseries_sql(Granularity::Day, &scope("2024-01-01", "2024-02-01"), 0);
         assert_eq!(sql.matches('?').count(), 3);
     }
 }

@@ -48,6 +48,14 @@ pub struct Config {
     /// (`ingest::asn::DEFAULT_DATACENTER_ASNS`); non-empty replaces it.
     #[serde(default)]
     pub datacenter_asns: Vec<u32>,
+    /// Referrer hosts whose events are dropped (referrer spam). A host covers
+    /// its subdomains. Empty (the default) drops nothing.
+    #[serde(default)]
+    pub blocked_referrers: Vec<String>,
+    /// A file with one such host per line; `#` starts a comment. Read once at
+    /// startup, and a file that cannot be read is a startup error.
+    #[serde(default)]
+    pub blocked_referrers_file: Option<PathBuf>,
     /// Dashboard origin for CORS restrictions on stats/dashboard routes.
     /// If not set, stats routes allow all origins.
     #[serde(default)]
@@ -408,6 +416,8 @@ impl Default for Config {
             geoip_db_path: None,
             asn_db_path: None,
             datacenter_asns: Vec::new(),
+            blocked_referrers: Vec::new(),
+            blocked_referrers_file: None,
             dashboard_origin: None,
             filter_bots: default_filter_bots(),
             retention_days: 0,
@@ -637,6 +647,19 @@ impl Config {
             }
             config.datacenter_asns = asns;
         }
+        // Comma-separated.
+        if let Ok(raw) = std::env::var("MALLARD_BLOCKED_REFERRERS") {
+            config.blocked_referrers = raw
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        if let Ok(path) = std::env::var("MALLARD_BLOCKED_REFERRERS_FILE")
+            && !path.trim().is_empty()
+        {
+            config.blocked_referrers_file = Some(PathBuf::from(path));
+        }
         if let Ok(origin) = std::env::var("MALLARD_DASHBOARD_ORIGIN") {
             if origin.trim().is_empty() {
                 config.dashboard_origin = None;
@@ -793,6 +816,12 @@ impl Config {
         if self.datacenter_asns.contains(&0) {
             return Err("datacenter_asns must not contain 0".to_string());
         }
+        // Build the list here, so a bad entry or an unreadable file stops
+        // startup with its name rather than leaving the list silently short.
+        crate::ingest::blocklist::ReferrerBlocklist::load(
+            &self.blocked_referrers,
+            self.blocked_referrers_file.as_deref(),
+        )?;
         Ok(())
     }
 
@@ -1862,6 +1891,52 @@ visitor_salt_rotation_days = 30
         );
         restore_env("MALLARD_ASN_DB", orig_db);
         restore_env("MALLARD_DATACENTER_ASNS", orig_asns);
+    }
+
+    #[test]
+    fn test_referrer_blocklist_env_and_validation() {
+        let _guard = env_lock();
+        let orig_list = std::env::var("MALLARD_BLOCKED_REFERRERS").ok();
+        let orig_file = std::env::var("MALLARD_BLOCKED_REFERRERS_FILE").ok();
+        set_env(
+            "MALLARD_BLOCKED_REFERRERS",
+            " spam.example, ,other.example ",
+        );
+        set_env("MALLARD_BLOCKED_REFERRERS_FILE", "  ");
+        let loaded = Config::load(None).unwrap();
+        assert_eq!(
+            loaded.config.blocked_referrers,
+            vec!["spam.example", "other.example"]
+        );
+        assert!(
+            loaded.config.blocked_referrers_file.is_none(),
+            "blank means unset"
+        );
+        restore_env("MALLARD_BLOCKED_REFERRERS", orig_list);
+        restore_env("MALLARD_BLOCKED_REFERRERS_FILE", orig_file);
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            data_dir: dir.path().to_path_buf(),
+            blocked_referrers: vec!["not a host".to_string()],
+            ..Config::default()
+        };
+        let err = config.validate().unwrap_err();
+        assert!(
+            err.contains("blocked_referrers") && err.contains("not a host"),
+            "{err}"
+        );
+        let config = Config {
+            data_dir: dir.path().to_path_buf(),
+            blocked_referrers_file: Some(dir.path().join("absent.txt")),
+            ..Config::default()
+        };
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .contains("blocked_referrers_file")
+        );
     }
 
     #[test]

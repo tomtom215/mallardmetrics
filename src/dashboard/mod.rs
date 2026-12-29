@@ -333,7 +333,7 @@ mod tests {
         }
         // API paths are not files of the bundle, and are left alone.
         let view = body_string(asset("view.js", None, HeaderMap::new()).await).await;
-        assert!(view.contains("/api/stats/main?${q}"));
+        assert!(view.contains("/api/stats/${key}?${q}"));
     }
 
     #[tokio::test]

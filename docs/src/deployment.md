@@ -88,6 +88,9 @@ addresses. Caddy discards the CDN's `X-Forwarded-For` unless you configure
 Mallard closes idle connections after 30 seconds. If your proxy keeps connections open,
 set its limit below that.
 
+To serve the tracking script from the tracked site's own domain instead of this host,
+see [Serving the script from your own domain](tracking-script.md#serving-the-script-from-your-own-domain).
+
 ## systemd
 
 Use a release archive for Linux (`*-unknown-linux-gnu`, needs glibc 2.36 or later) or your

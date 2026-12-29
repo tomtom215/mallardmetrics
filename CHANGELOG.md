@@ -74,6 +74,9 @@ Read [Upgrading](docs/src/upgrading.md) before updating from 0.2.0.
 - `--healthcheck`, `--install-extension` and `--test-webhook` accept a configuration file.
 - Metrics for failed commits, the last flush, the running version and webhook messages; Prometheus rules, a Grafana dashboard and a systemd unit.
 - Tracker attribute `data-link-query`. The query of clicked links is no longer sent by default.
+- `compare` on `/api/stats/timeseries` and `/api/stats/breakdown/*`: each bucket and each row carries the earlier window's figures in `comparison`. The chart draws the earlier period and the breakdowns show the change.
+- A referrer blocklist: `blocked_referrers` and `blocked_referrers_file` drop referrer spam like bots, counted in `mallard_referrer_blocked_total`.
+- Instructions for serving the tracker from the tracked site's own domain, and measured capacity figures in `PERF.md`.
 
 ### Changed
 
@@ -86,7 +89,7 @@ Read [Upgrading](docs/src/upgrading.md) before updating from 0.2.0.
 - API errors contain a `code`.
 - The dashboard has been rebuilt; its address contains the current view.
 - Health checks query the database at most once a second.
-- Rust 1.100.1.
+- Rust 1.101.0.
 
 ## [0.2.0] - 2026-08-31
 

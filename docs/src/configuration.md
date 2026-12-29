@@ -57,6 +57,8 @@ These are read from the environment only, so the file can be shared.
 | `rate_limit_per_site` `MALLARD_RATE_LIMIT` | `0` (off) | Events per second for one site. |
 | `rate_limit_per_ip` `MALLARD_RATE_LIMIT_PER_IP` | `0` (off) | Events per second for one client (an IPv4 address or IPv6 /64). Checked before the site's limit, so one client cannot use up a site's allowance. |
 | `filter_bots` `MALLARD_FILTER_BOTS` | `true` | Drop known bots by User-Agent. |
+| `blocked_referrers` `MALLARD_BLOCKED_REFERRERS` | none | Drop events whose referrer is one of these hosts or a subdomain of one. See [Referrer blocklist](#referrer-blocklist). |
+| `blocked_referrers_file` `MALLARD_BLOCKED_REFERRERS_FILE` | none | The same, read from a file with one host per line. |
 | `commit_interval_ms` `MALLARD_COMMIT_INTERVAL_MS` | `1000` | Write accepted events to the database this often (10 to 60000). A crash loses at most this much, and reports lag by it. |
 | `flush_event_count` `MALLARD_FLUSH_COUNT` | `1000` | Write them early once this many are waiting. |
 | `flush_interval_secs` `MALLARD_FLUSH_INTERVAL` | `300` | Move events from the database to Parquet files this often. Reports see them either way. |
@@ -152,3 +154,21 @@ missing or wrong file stops startup.
 People who browse through a company VPN or a server in one of these networks are dropped
 too. Behind a proxy without `trust_proxy_headers`, every visitor has the proxy's address
 and everything may be dropped, so check the counter after turning it on.
+
+## Referrer blocklist
+
+Referrer spam is fake events whose referrer is the spammer's site, sent so that it shows
+up in your reports. `blocked_referrers` (`MALLARD_BLOCKED_REFERRERS`, comma-separated)
+lists hosts whose events are dropped like bots and counted in
+`mallard_referrer_blocked_total`. A host covers its subdomains: `spam.example` also
+blocks `www.spam.example` and `free.spam.example`, but not `notspam.example`.
+
+`blocked_referrers_file` (`MALLARD_BLOCKED_REFERRERS_FILE`) names a file with one host
+per line; blank lines and lines starting with `#` are skipped, and a leading `*.` or `.`
+is ignored, so a published spam list can be used as it is. Both settings can be set at
+once. The file is read at startup, so restart after changing it; a file that cannot be
+read, or an entry that is not a host name, stops startup.
+
+Nothing is blocked by default. Blocking is by the referrer alone: a visitor who really
+follows a link from a listed site is dropped too, and events with no referrer are never
+blocked.

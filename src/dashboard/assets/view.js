@@ -106,25 +106,28 @@ export function reportQuery({ siteId, period, startDate, endDate, filters }) {
   return parts.join('&');
 }
 
+/** The `compare` parameter of the reports that take one: headline, chart, breakdowns. */
+const compareQuery = (view) => (view.compare && view.compare !== 'none' ? `&compare=${view.compare}` : '');
+
 /** The URL of one report for the current view. */
 export function reportUrl(key, view) {
   const q = reportQuery(view);
   const enc = encodeURIComponent;
   switch (key) {
-    case 'main': return `/api/stats/main?${q}${view.compare === 'none' ? '' : `&compare=${view.compare}`}`;
+    case 'main': case 'timeseries': return `/api/stats/${key}?${q}${compareQuery(view)}`;
     case 'realtime': {
       // It has the filters but not the dates: its window is its own.
       const filters = view.filters.length > 0 ? `&filters=${enc(serializeFilters(view.filters))}` : '';
       return `/api/stats/realtime?site_id=${enc(view.siteId)}${filters}`;
     }
-    case 'timeseries': case 'revenue': case 'goals': case 'properties': return `/api/stats/${key}?${q}`;
+    case 'revenue': case 'goals': case 'properties': return `/api/stats/${key}?${q}`;
     case 'funnel': return `/api/stats/funnel?${q}&steps=${enc(view.funnelSteps)}&window=${enc('1 day')}${view.funnelModes ? `&modes=${enc(view.funnelModes)}` : ''}`;
     case 'retention': return `/api/stats/retention?${q}&weeks=${RETENTION_WEEKS}`;
     case 'sequences': return `/api/stats/sequences?${q}&steps=${enc(view.sequenceSteps)}`;
     case 'flow': return `/api/stats/flow?${q}&page=${enc(view.flowPage)}&direction=${view.flowDirection}`;
     default: {
       const slug = key.slice(3);
-      return `/api/stats/breakdown/${slug}?${q}&limit=${view.limits[slug] || LIMIT_STEPS[0]}`;
+      return `/api/stats/breakdown/${slug}?${q}&limit=${view.limits[slug] || LIMIT_STEPS[0]}${compareQuery(view)}`;
     }
   }
 }

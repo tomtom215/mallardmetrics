@@ -468,6 +468,53 @@ impl DateRange {
             .map(|end| end - chrono::Duration::microseconds(1))
             .map_or_else(|| self.end.clone(), |last| last.date().to_string())
     }
+
+    /// How many days this range lies before `later`, whose start is a date.
+    ///
+    /// Both starts are whole dates, so the distance is whole days.
+    fn days_before(&self, later: &Self) -> Result<i64, ApiError> {
+        let own = parse_date(&self.start, "start_date")?;
+        let other = parse_date(&later.start, "start_date")?;
+        Ok((other - own).num_days())
+    }
+}
+
+impl StatsParams {
+    /// The comparison asked for, if any.
+    pub fn compare(&self) -> Result<Option<Compare>, ApiError> {
+        self.compare
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(|raw| {
+                Compare::from_slug(raw).ok_or_else(|| {
+                    ApiError::BadRequest(format!(
+                        "Invalid compare: {raw:?}. Use 'previous_period' or 'year_over_year'."
+                    ))
+                })
+            })
+            .transpose()
+    }
+}
+
+/// The window `range` is compared against, cut where `range` has got to, or
+/// `None` when no comparison was asked for or none can be honest.
+///
+/// Half an hour into a day of rounded timestamps, "until now" yesterday could
+/// only mean one whole hour against half of one. No comparison is better than a
+/// false collapse; over several days an hour does not matter.
+fn comparison_window(
+    state: &AppState,
+    range: &DateRange,
+    compare: Option<Compare>,
+) -> Result<Option<DateRange>, ApiError> {
+    let now = chrono::Utc::now().naive_utc();
+    let Some(mode) =
+        compare.filter(|_| !(state.round_timestamps && range.days == 1 && range.holds(now)))
+    else {
+        return Ok(None);
+    };
+    Ok(Some(range.compared_with(mode)?.elapsed_as_of(range, now)))
 }
 
 fn parse_date(raw: &str, field: &str) -> Result<NaiveDate, ApiError> {
@@ -928,19 +975,7 @@ pub async fn get_main_stats(
     let filters = parse_filters(params.filters.as_deref().unwrap_or_default())?;
     let filter_key = filters_cache_key(&filters);
 
-    let compare = params
-        .compare
-        .as_deref()
-        .map(str::trim)
-        .filter(|c| !c.is_empty())
-        .map(|raw| {
-            Compare::from_slug(raw).ok_or_else(|| {
-                ApiError::BadRequest(format!(
-                    "Invalid compare: {raw:?}. Use 'previous_period' or 'year_over_year'."
-                ))
-            })
-        })
-        .transpose()?;
+    let compare = params.compare()?;
 
     let scope = state
         .scope(&params.site_id, &range.start, &range.end)
@@ -961,14 +996,7 @@ pub async fn get_main_stats(
         current.sessions_unavailable_reason = Some("timestamps_rounded".to_string());
     }
 
-    // Half an hour into a day of rounded timestamps, "until now" yesterday could
-    // only mean one whole hour against half of one. No comparison is better than a
-    // false collapse; over several days an hour does not matter.
-    let now = chrono::Utc::now().naive_utc();
-    let compare =
-        compare.filter(|_| !(state.round_timestamps && range.days == 1 && range.holds(now)));
-    if let Some(mode) = compare {
-        let previous = range.compared_with(mode)?.elapsed_as_of(&range, now);
+    if let Some(previous) = comparison_window(&state, &range, compare)? {
         // The comparison is cached under its own window, so switching a
         // dashboard between "previous period" and "year over year" reuses
         // whatever either has already computed.
@@ -1031,9 +1059,10 @@ pub async fn get_timeseries(
     let granularity = timeseries::Granularity::for_span_days(range.days);
     let filters = parse_filters(params.filters.as_deref().unwrap_or_default())?;
     let filter_key = filters_cache_key(&filters);
+    let compare = params.compare()?;
     let scope = state
         .scope(&params.site_id, &range.start, &range.end)
-        .with_filters(filters);
+        .with_filters(filters.clone());
     let key = cache_key(
         "ts",
         &params.site_id,
@@ -1044,10 +1073,40 @@ pub async fn get_timeseries(
             &filter_key,
         ],
     );
-    cached_scoped(&state, key, scope, 0, move |conn, scope| {
+    let Json(current) = cached_scoped(&state, key, scope, 0, move |conn, scope| {
         timeseries::query_timeseries(conn, scope, granularity)
     })
-    .await
+    .await?;
+
+    let Some(previous) = comparison_window(&state, &range, compare)? else {
+        return Ok(Json(current));
+    };
+    // The earlier series takes the current window's buckets, so that bucket k
+    // of each covers the same stretch of time; see `query_timeseries_shifted`.
+    let shift = previous.days_before(&range)?;
+    let previous_scope = state
+        .scope(&params.site_id, &previous.start, &previous.end)
+        .with_filters(filters);
+    let previous_key = cache_key(
+        "ts",
+        &params.site_id,
+        &[
+            &previous.start,
+            &previous.end,
+            &format!("{granularity:?}"),
+            &filter_key,
+            &shift.to_string(),
+        ],
+    );
+    let Json(earlier) = cached_scoped(
+        &state,
+        previous_key,
+        previous_scope,
+        0,
+        move |conn, scope| timeseries::query_timeseries_shifted(conn, scope, granularity, shift),
+    )
+    .await?;
+    Ok(Json(timeseries::with_comparison(current, earlier)))
 }
 
 /// GET /api/stats/breakdown/{dimension} — a breakdown by any dimension.
@@ -1077,9 +1136,10 @@ pub async fn get_breakdown(
 
     let filters = parse_filters(params.filters.as_deref().unwrap_or_default())?;
     let filter_key = filters_cache_key(&filters);
+    let compare = params.compare()?;
     let scope = state
         .scope(&params.site_id, &range.start, &range.end)
-        .with_filters(filters);
+        .with_filters(filters.clone());
     let key = cache_key(
         "bd",
         &params.site_id,
@@ -1091,10 +1151,32 @@ pub async fn get_breakdown(
             &filter_key,
         ],
     );
-    cached_scoped(&state, key, scope, 0, move |conn, scope| {
+    let Json(rows) = cached_scoped(&state, key, scope, 0, move |conn, scope| {
         breakdowns::query_breakdown(conn, scope, dim, limit)
     })
-    .await
+    .await?;
+
+    let Some(previous) = comparison_window(&state, &range, compare)? else {
+        return Ok(Json(rows));
+    };
+    // The earlier window is asked about these rows' values, not for its own
+    // top rows: a value that ranked lower then still gets its real count.
+    let values: Vec<String> = rows.iter().map(|r| r.value.clone()).collect();
+    let previous_scope = state
+        .scope(&params.site_id, &previous.start, &previous.end)
+        .with_filters(filters);
+    let mut parts: Vec<&str> = vec![&dimension, &previous.start, &previous.end, &filter_key];
+    parts.extend(values.iter().map(String::as_str));
+    let previous_key = cache_key("bdc", &params.site_id, &parts);
+    let Json(earlier) = cached_scoped(
+        &state,
+        previous_key,
+        previous_scope,
+        0,
+        move |conn, scope| breakdowns::query_breakdown_values(conn, scope, dim, &values),
+    )
+    .await?;
+    Ok(Json(breakdowns::with_comparison(rows, earlier)))
 }
 
 /// GET /api/stats/realtime — activity in the last few minutes.

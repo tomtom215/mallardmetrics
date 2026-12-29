@@ -19,6 +19,58 @@ pub struct BreakdownRow {
     /// `events` are totals over those sessions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sessions: Option<u64>,
+    /// The same value's counts in the window this report is compared against,
+    /// when a comparison was asked for. Zeros mean it did not occur then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparison: Option<BreakdownCounts>,
+}
+
+/// The counts of one breakdown row, without its value.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BreakdownCounts {
+    pub visitors: u64,
+    pub pageviews: u64,
+    pub events: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sessions: Option<u64>,
+}
+
+/// Attach to each of `rows` the counts of the same value among `earlier`.
+///
+/// `earlier` comes from [`query_breakdown_values`] over the comparison window
+/// for exactly these rows' values, so a value missing from it occurred zero
+/// times there, and a zero is the truth rather than a truncated list.
+pub fn with_comparison(
+    mut rows: Vec<BreakdownRow>,
+    earlier: Vec<BreakdownRow>,
+) -> Vec<BreakdownRow> {
+    let mut by_value: std::collections::HashMap<String, BreakdownCounts> = earlier
+        .into_iter()
+        .map(|r| {
+            (
+                r.value,
+                BreakdownCounts {
+                    visitors: r.visitors,
+                    pageviews: r.pageviews,
+                    events: r.events,
+                    sessions: r.sessions,
+                },
+            )
+        })
+        .collect();
+    for row in &mut rows {
+        row.comparison = Some(
+            by_value
+                .remove(&row.value)
+                .unwrap_or_else(|| BreakdownCounts {
+                    visitors: 0,
+                    pageviews: 0,
+                    events: 0,
+                    sessions: row.sessions.map(|_| 0),
+                }),
+        );
+    }
+    rows
 }
 
 /// Dimensions a breakdown can group by.
@@ -254,6 +306,37 @@ pub fn query_breakdown(
     dimension: Dimension,
     limit: usize,
 ) -> Result<Vec<BreakdownRow>, duckdb::Error> {
+    run_breakdown(conn, scope, dimension, limit, &[])
+}
+
+/// The rows of a breakdown for just these `values`, however they rank.
+///
+/// For the window a report is compared against: the values are those of the
+/// current report's rows, and a value that is absent from the result did not
+/// occur. `(unknown)` names the rows without a value, as in the report.
+///
+/// # Errors
+///
+/// Returns an error if the query fails.
+pub fn query_breakdown_values(
+    conn: &Connection,
+    scope: &QueryScope,
+    dimension: Dimension,
+    values: &[String],
+) -> Result<Vec<BreakdownRow>, duckdb::Error> {
+    if values.is_empty() {
+        return Ok(Vec::new());
+    }
+    run_breakdown(conn, scope, dimension, values.len(), values)
+}
+
+fn run_breakdown(
+    conn: &Connection,
+    scope: &QueryScope,
+    dimension: Dimension,
+    limit: usize,
+    values: &[String],
+) -> Result<Vec<BreakdownRow>, duckdb::Error> {
     let visit_scope;
     let scope = if dimension.is_acquisition() {
         visit_scope = scope.clone().attributed();
@@ -264,18 +347,20 @@ pub fn query_breakdown(
     // Where visits came from, counted per visit: much less to sort than giving
     // every event its visit's source first.
     let per_visit = dimension.is_acquisition() && !scope.rounded && !scope.hides_visit_source();
+    let only = values_clause(values.len());
     let sql = if per_visit {
-        visit_breakdown_sql(dimension, scope, limit)
+        visit_breakdown_sql(dimension, scope, limit, &only)
     } else {
-        breakdown_sql(dimension, scope, limit)
+        breakdown_sql(dimension, scope, limit, &only)
     };
     let mut stmt = conn.prepare(&sql)?;
     let session_level = dimension.is_session_level();
-    let params = if per_visit || session_level {
+    let mut params = if per_visit || session_level {
         sessions::per_session_params(scope)
     } else {
         scope.params()
     };
+    params.extend(values.iter().map(String::as_str));
 
     stmt.query_map(duckdb::params_from_iter(params), |row| {
         Ok(BreakdownRow {
@@ -288,13 +373,29 @@ pub fn query_breakdown(
             } else {
                 None
             },
+            comparison: None,
         })
     })?
     .collect()
 }
 
+/// ` AND <value> IN (?, ...)` with one placeholder per value, to go after the
+/// other conditions; empty for no restriction. The caller binds the values
+/// after every other parameter, and puts the column in place of `{}`.
+fn values_clause(count: usize) -> String {
+    if count == 0 {
+        return String::new();
+    }
+    format!(" AND {{}} IN ({})", vec!["?"; count].join(", "))
+}
+
 /// SQL for a breakdown by where visits came from.
-fn visit_breakdown_sql(dimension: Dimension, scope: &QueryScope, limit: usize) -> String {
+fn visit_breakdown_sql(
+    dimension: Dimension,
+    scope: &QueryScope,
+    limit: usize,
+    only: &str,
+) -> String {
     format!(
         "{cte}
          SELECT source_value,
@@ -302,11 +403,12 @@ fn visit_breakdown_sql(dimension: Dimension, scope: &QueryScope, limit: usize) -
                 SUM(matching_pageviews)::UBIGINT,
                 SUM(matching_events)::UBIGINT
          FROM per_visit
-         WHERE matching_events >= 1
+         WHERE matching_events >= 1{only}
          GROUP BY source_value
          ORDER BY visitors DESC, source_value
          LIMIT {limit}",
-        cte = sessions::visits_cte(scope, Some(dimension))
+        cte = sessions::visits_cte(scope, Some(dimension)),
+        only = only.replace("{}", "source_value"),
     )
 }
 
@@ -316,7 +418,7 @@ fn visit_breakdown_sql(dimension: Dimension, scope: &QueryScope, limit: usize) -
 /// the API layer, so it cannot carry SQL, and binding it would put an integer
 /// parameter after a variable number of filter values — an ordering that is
 /// easy to get wrong and hard to notice.
-fn breakdown_sql(dimension: Dimension, scope: &QueryScope, limit: usize) -> String {
+fn breakdown_sql(dimension: Dimension, scope: &QueryScope, limit: usize, only: &str) -> String {
     let col = dimension.expression();
 
     match dimension {
@@ -326,6 +428,12 @@ fn breakdown_sql(dimension: Dimension, scope: &QueryScope, limit: usize) -> Stri
             } else {
                 "exit_page"
             };
+            let only = only.replace("{}", page);
+            // `only` starts with ` AND`; without a WHERE of its own the first
+            // condition is spelled out.
+            let only = only
+                .strip_prefix(" AND")
+                .map(|rest| format!(" WHERE{rest}"));
             format!(
                 "{cte}
                  SELECT {page},
@@ -333,26 +441,29 @@ fn breakdown_sql(dimension: Dimension, scope: &QueryScope, limit: usize) -> Stri
                         SUM(page_count)::UBIGINT,
                         SUM(event_count)::UBIGINT,
                         COUNT(*)
-                 FROM per_session
+                 FROM per_session{only}
                  GROUP BY {page}
                  ORDER BY COUNT(DISTINCT visitor_id) DESC, {page}
                  LIMIT {limit}",
-                cte = sessions::per_session_cte(scope)
+                cte = sessions::per_session_cte(scope),
+                only = only.unwrap_or_default(),
             )
         }
         _ => {
             let where_clause = scope.where_clause();
             let events = scope.events();
+            let value = format!("COALESCE({col}, '(unknown)')");
             format!(
-                "SELECT COALESCE({col}, '(unknown)') AS dim_value,
+                "SELECT {value} AS dim_value,
                         COUNT(DISTINCT visitor_id) AS visitors,
                         COUNT(*) FILTER (WHERE event_name = 'pageview') AS pageviews,
                         COUNT(*) AS events
                  FROM {events}
-                 WHERE {where_clause}
+                 WHERE {where_clause}{only}
                  GROUP BY dim_value
                  ORDER BY visitors DESC, dim_value
-                 LIMIT {limit}"
+                 LIMIT {limit}",
+                only = only.replace("{}", &value),
             )
         }
     }
@@ -382,6 +493,105 @@ mod tests {
         assert_eq!(rows[0].visitors, 2);
         assert_eq!(rows[0].pageviews, 2);
         assert_eq!(rows[0].events, 2);
+    }
+
+    #[test]
+    fn test_breakdown_values_answer_for_exactly_those_values() {
+        // The comparison window is asked about the current rows' values, so a
+        // value that ranked low or not at all is still answered, and `(unknown)`
+        // names the rows without one.
+        let db = TestDb::new();
+        for (visitor, browser) in [
+            ("v1", Some("Chrome")),
+            ("v2", Some("Chrome")),
+            ("v3", Some("Firefox")),
+            ("v4", None),
+        ] {
+            db.insert_dimensional(
+                visitor,
+                "2024-01-15 10:00:00",
+                "/",
+                browser,
+                None,
+                None,
+                None,
+            );
+        }
+        let range = scope("2024-01-01", "2024-02-01");
+        let asked = [
+            "Firefox".to_string(),
+            "(unknown)".to_string(),
+            "Safari".to_string(),
+        ];
+        let rows = query_breakdown_values(&db.conn, &range, Dimension::Browser, &asked).unwrap();
+        let mut got: Vec<(&str, u64)> = rows
+            .iter()
+            .map(|r| (r.value.as_str(), r.visitors))
+            .collect();
+        got.sort_unstable();
+        assert_eq!(
+            got,
+            vec![("(unknown)", 1), ("Firefox", 1)],
+            "Chrome was not asked, Safari never occurred"
+        );
+        assert!(
+            query_breakdown_values(&db.conn, &range, Dimension::Browser, &[])
+                .unwrap()
+                .is_empty()
+        );
+
+        let current = query_breakdown(&db.conn, &range, Dimension::Browser, 10).unwrap();
+        let merged = with_comparison(current, rows);
+        let chrome = merged.iter().find(|r| r.value == "Chrome").unwrap();
+        assert_eq!(
+            chrome.comparison.as_ref().map(|c| c.visitors),
+            Some(0),
+            "absent from the earlier window means zero"
+        );
+        let firefox = merged.iter().find(|r| r.value == "Firefox").unwrap();
+        assert_eq!(firefox.comparison.as_ref().map(|c| c.visitors), Some(1));
+    }
+
+    #[test]
+    fn test_breakdown_values_restrict_every_query_shape() {
+        // Plain, per-visit (acquisition) and per-session (entry page) breakdowns
+        // build their SQL differently; each must bind one value per placeholder.
+        let db = TestDb::new();
+        db.insert_dimensional(
+            "v1",
+            "2024-01-15 10:00:00",
+            "/",
+            Some("Chrome"),
+            None,
+            Some("newsletter"),
+            None,
+        );
+        db.insert_dimensional(
+            "v2",
+            "2024-01-15 10:00:00",
+            "/pricing",
+            Some("Chrome"),
+            None,
+            None,
+            None,
+        );
+        let range = scope("2024-01-01", "2024-02-01");
+        for (dimension, wanted, absent) in [
+            (Dimension::UtmSource, "newsletter", "twitter"),
+            (Dimension::EntryPage, "/pricing", "/nowhere"),
+            (Dimension::Page, "/", "/nowhere"),
+        ] {
+            let rows = query_breakdown_values(
+                &db.conn,
+                &range,
+                dimension,
+                &[wanted.to_string(), absent.to_string()],
+            )
+            .unwrap();
+            assert_eq!(rows.len(), 1, "{dimension:?}: {rows:?}");
+            assert_eq!(rows[0].value, wanted, "{dimension:?}");
+            assert_eq!(rows[0].visitors, 1, "{dimension:?}");
+        }
     }
 
     #[test]
@@ -944,7 +1154,7 @@ mod tests {
 
     #[test]
     fn test_sql_uses_bound_parameters_for_user_input() {
-        let sql = breakdown_sql(Dimension::Page, &scope("2024-01-01", "2024-02-01"), 10);
+        let sql = breakdown_sql(Dimension::Page, &scope("2024-01-01", "2024-02-01"), 10, "");
         assert_eq!(sql.matches('?').count(), 3, "site, start, end");
         assert!(!sql.contains("test.com"));
         assert!(
@@ -960,7 +1170,7 @@ mod tests {
             "2024-02-01",
             "browsers==Chrome;countries!=US",
         );
-        let sql = breakdown_sql(Dimension::Page, &scope, 10);
+        let sql = breakdown_sql(Dimension::Page, &scope, 10, "");
         assert_eq!(
             sql.matches('?').count(),
             scope.params().len(),
@@ -975,7 +1185,7 @@ mod tests {
     #[test]
     fn test_entry_page_sql_rejects_unsafe_session_window() {
         let bad = QueryScope::new("a.com", "s", "e", "1 minute; DROP TABLE events");
-        let sql = breakdown_sql(Dimension::EntryPage, &bad, 10);
+        let sql = breakdown_sql(Dimension::EntryPage, &bad, 10, "");
         assert!(sql.contains("INTERVAL '30 minutes'"));
         assert!(!sql.contains("DROP TABLE"));
     }
@@ -1161,7 +1371,7 @@ mod tests {
             ] {
                 let mut stmt = db
                     .conn
-                    .prepare(&breakdown_sql(dimension, &per_event, 50))
+                    .prepare(&breakdown_sql(dimension, &per_event, 50, ""))
                     .unwrap();
                 let expected = stmt
                     .query_map(duckdb::params_from_iter(per_event.params()), |r| {

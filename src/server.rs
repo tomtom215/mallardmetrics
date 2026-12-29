@@ -678,20 +678,7 @@ fn write_counters(out: &mut String, state: &AppState) {
         "gauge",
         state.last_flush_success_unix.load(Ordering::Relaxed),
     );
-    metric(
-        out,
-        "mallard_rate_limit_rejections_total",
-        "Ingest requests rejected by a rate limiter",
-        "counter",
-        state.rate_limit_rejections_total.load(Ordering::Relaxed),
-    );
-    metric(
-        out,
-        "mallard_datacenter_filtered_total",
-        "Events dropped because the client address is in a listed hosting/datacenter ASN",
-        "counter",
-        state.datacenter.filtered(),
-    );
+    write_filter_counters(out, state);
     metric(
         out,
         "mallard_login_failures_total",
@@ -719,6 +706,31 @@ fn write_counters(out: &mut String, state: &AppState) {
         "Cache entries evicted to stay within the entry cap",
         "counter",
         state.query_cache.evictions.load(Ordering::Relaxed),
+    );
+}
+
+/// Ingest requests turned away before they became events.
+fn write_filter_counters(out: &mut String, state: &AppState) {
+    metric(
+        out,
+        "mallard_rate_limit_rejections_total",
+        "Ingest requests rejected by a rate limiter",
+        "counter",
+        state.rate_limit_rejections_total.load(Ordering::Relaxed),
+    );
+    metric(
+        out,
+        "mallard_datacenter_filtered_total",
+        "Events dropped because the client address is in a listed hosting/datacenter ASN",
+        "counter",
+        state.datacenter.filtered(),
+    );
+    metric(
+        out,
+        "mallard_referrer_blocked_total",
+        "Events dropped because the referrer is on the blocklist",
+        "counter",
+        state.referrer_blocklist.blocked(),
     );
 }
 

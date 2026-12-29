@@ -94,6 +94,7 @@ pub fn query_daily_export(
                  date,
                  visitors,
                  pageviews,
+                 ..
              }| {
                 let top_page = lookup(&top_pages, &date).unwrap_or_else(|| "(none)".to_string());
                 let top_source =

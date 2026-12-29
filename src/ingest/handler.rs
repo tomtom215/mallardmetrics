@@ -155,6 +155,8 @@ pub struct AppState {
     pub geoip: GeoIpReader,
     /// Optional hosting/datacenter traffic filter (off unless `asn_db_path` is set).
     pub datacenter: crate::ingest::asn::DatacenterFilter,
+    /// Referrers whose events are dropped; see `ingest::blocklist`.
+    pub referrer_blocklist: crate::ingest::blocklist::ReferrerBlocklist,
     pub filter_bots: bool,
     pub sessions: SessionStore,
     pub api_keys: ApiKeyStore,
@@ -252,6 +254,8 @@ pub enum RejectReason {
     Bot,
     /// The client address belongs to a listed hosting/datacenter ASN.
     Datacenter,
+    /// The referrer is on the operator's blocklist (referrer spam).
+    Referrer,
 }
 
 impl RejectReason {
@@ -262,7 +266,7 @@ impl RejectReason {
             Self::Invalid | Self::SiteId => StatusCode::BAD_REQUEST,
             Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
             // Bot traffic is accepted-and-dropped so crawlers do not retry.
-            Self::Bot | Self::Datacenter => StatusCode::ACCEPTED,
+            Self::Bot | Self::Datacenter | Self::Referrer => StatusCode::ACCEPTED,
         }
     }
 }
@@ -497,6 +501,13 @@ pub fn build_event(
     if state.datacenter.is_datacenter(&ip) {
         return Err(RejectReason::Datacenter);
     }
+    if payload
+        .referrer
+        .as_deref()
+        .is_some_and(|r| state.referrer_blocklist.blocks(r))
+    {
+        return Err(RejectReason::Referrer);
+    }
 
     let now = Utc::now();
     let visitor_id = if state.suppress_visitor_id {
@@ -616,6 +627,8 @@ fn record_rejection(state: &AppState, reason: RejectReason) {
             .fetch_add(1, Ordering::Relaxed);
     } else if reason == RejectReason::Datacenter {
         state.datacenter.record();
+    } else if reason == RejectReason::Referrer {
+        state.referrer_blocklist.record();
     }
 }
 
@@ -1583,6 +1596,32 @@ mod tests {
             StatusCode::ACCEPTED,
             "bots are accepted-and-dropped so crawlers do not retry"
         );
+    }
+
+    #[test]
+    fn test_build_event_drops_blocked_referrers_like_bots() {
+        let blocklist =
+            crate::ingest::blocklist::ReferrerBlocklist::load(&["spam.example".to_string()], None)
+                .unwrap();
+        let state = crate::test_support::state_builder()
+            .referrer_blocklist(blocklist)
+            .build_state();
+        let mut p = payload("example.com");
+        p.referrer = Some("https://www.spam.example/offer".to_string());
+        let err = build_event(&state, &HeaderMap::new(), None, &p).unwrap_err();
+        assert_eq!(err, RejectReason::Referrer);
+        assert_eq!(
+            err.status(),
+            StatusCode::ACCEPTED,
+            "spammers must not retry"
+        );
+        record_rejection(&state, err);
+        assert_eq!(state.referrer_blocklist.blocked(), 1);
+
+        p.referrer = Some("https://news.example/".to_string());
+        assert!(build_event(&state, &HeaderMap::new(), None, &p).is_ok());
+        p.referrer = None;
+        assert!(build_event(&state, &HeaderMap::new(), None, &p).is_ok());
     }
 
     #[test]

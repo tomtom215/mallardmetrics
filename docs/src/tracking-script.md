@@ -110,6 +110,73 @@ does not ask the server for permission first (a CORS preflight). In browsers wit
 
 Events are not retried. One sent while the server is down is lost.
 
+## Serving the script from your own domain
+
+Content blockers keep lists of analytics hosts, and `analytics.example.com` may be on
+one even though Mallard stores nothing personal. Served from the site's own address,
+the script is an ordinary file of the site. Two paths on your web server are proxied to
+Mallard: the script and `/api/event`. The script sends events to the origin it was loaded
+from, so with those two paths in place the tag needs no `data-api`:
+
+```html
+<script defer src="https://example.com/mallard.js" data-domain="example.com"></script>
+```
+
+With Caddy serving `example.com`, next to your site's own handlers:
+
+```caddy
+example.com {
+    handle /mallard.js {
+        reverse_proxy https://analytics.example.com {
+            header_up Host {upstream_hostport}
+        }
+    }
+    handle /api/event {
+        reverse_proxy https://analytics.example.com {
+            header_up Host {upstream_hostport}
+        }
+    }
+    # ... your site
+}
+```
+
+With nginx:
+
+```nginx
+location = /mallard.js {
+    proxy_pass https://analytics.example.com/mallard.js;
+    proxy_set_header Host analytics.example.com;
+    proxy_ssl_server_name on;
+}
+location = /api/event {
+    proxy_pass https://analytics.example.com/api/event;
+    proxy_set_header Host analytics.example.com;
+    proxy_ssl_server_name on;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+}
+```
+
+Add `/mallard-extras.js` the same way if you use the [extras](extras.md). To use other
+paths, say `/stats.js` and `/stats/event`, proxy those to `/mallard.js` and `/api/event`
+and set `data-api="https://example.com/stats/event"` on the tag.
+
+What changes:
+
+- **The visitor's address** now reaches Mallard through one more proxy, so visitor IDs,
+  locations and rate limits need the right [`trusted_proxy_hops`](configuration.md#behind-a-proxy).
+  Visitor, your web server, Mallard's own proxy, Mallard is two hops. Caddy in front of
+  Mallard replaces `X-Forwarded-For` with the address it was contacted from unless your
+  web server's address is in its `trusted_proxies`; nginx with
+  `$proxy_add_x_forwarded_for` appends to it. The `/api/event` path is the only one that
+  needs the header. Without this, every visitor of that site has your web server's
+  address: one visitor, one location.
+- **The site allowlist** (`site_ids`) still works: the browser sends
+  `Origin: https://example.com` with the event, which is the site.
+- **Caching**: Mallard sends the script with a one-hour cache lifetime, which your proxy
+  passes on. The pixel answer is marked uncacheable and must stay so; do not add caching
+  for `/api/event`.
+- **Do Not Track and `data-exclude`** are unchanged: they are decided in the browser.
+
 ## Without JavaScript
 
 Any client can post events; see [Event Ingestion](api-reference/ingestion.md). Send a
