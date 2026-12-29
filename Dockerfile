@@ -14,7 +14,7 @@
 # image may be newer than the builder, never older.
 
 # The tag must match rust-toolchain.toml (CI compares them).
-FROM rust:1.100.1-bookworm AS builder
+FROM rust:1.101.0-bookworm AS builder
 ARG TARGETARCH
 WORKDIR /build
 

@@ -1,4 +1,4 @@
-//! Shared test fixtures for building an [`AppState`](crate::ingest::handler::AppState).
+//! Shared test fixtures for building an [`AppState`].
 //!
 //! `AppState` has thirty-odd fields, and the previous suite built it by hand in
 //! five separate places. Adding one field meant editing all five, and a test
@@ -55,6 +55,7 @@ pub struct AppStateBuilder {
     suppress_screen_size: bool,
     geoip_precision: String,
     datacenter: crate::ingest::asn::DatacenterFilter,
+    referrer_blocklist: crate::ingest::blocklist::ReferrerBlocklist,
     visitor_salt_rotation_days: u32,
     api_keys: ApiKeyStore,
     share: crate::api::share::ShareState,
@@ -87,6 +88,7 @@ impl Default for AppStateBuilder {
             suppress_screen_size: false,
             geoip_precision: "city".to_string(),
             datacenter: crate::ingest::asn::DatacenterFilter::disabled(),
+            referrer_blocklist: crate::ingest::blocklist::ReferrerBlocklist::disabled(),
             visitor_salt_rotation_days: 1,
             api_keys: ApiKeyStore::default(),
             share: crate::api::share::ShareState::in_memory(),
@@ -143,6 +145,13 @@ impl AppStateBuilder {
     #[must_use]
     pub fn datacenter(mut self, filter: crate::ingest::asn::DatacenterFilter) -> Self {
         self.datacenter = filter;
+        self
+    }
+
+    /// Install a referrer blocklist (empty by default).
+    #[must_use]
+    pub fn referrer_blocklist(mut self, list: crate::ingest::blocklist::ReferrerBlocklist) -> Self {
+        self.referrer_blocklist = list;
         self
     }
 
@@ -227,6 +236,7 @@ impl AppStateBuilder {
             allowed_sites: self.allowed_sites,
             geoip: GeoIpReader::open(None),
             datacenter: self.datacenter,
+            referrer_blocklist: self.referrer_blocklist,
             filter_bots: self.filter_bots,
             sessions: SessionStore::new(3600),
             api_keys: self.api_keys,

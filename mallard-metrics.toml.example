@@ -132,6 +132,14 @@ log_format = "text"            # MALLARD_LOG_FORMAT — "text" or "json"
 # docs/src/configuration.md); a non-empty list REPLACES it.
 # datacenter_asns = [16509, 14061]             # MALLARD_DATACENTER_ASNS (comma-separated, "AS16509" accepted)
 
+# Referrer blocklist. OFF unless set. Events whose referrer is one of these
+# hosts, or a subdomain of one, are dropped like bots (202, not stored) and
+# counted in mallard_referrer_blocked_total. The file has one host per line,
+# "#" starts a comment, a leading "*." is ignored; it is read once at startup
+# and an unreadable file or an entry that is not a host name stops startup.
+# blocked_referrers = ["spam.example"]         # MALLARD_BLOCKED_REFERRERS (comma-separated)
+# blocked_referrers_file = "/data/referrer-spam.txt"   # MALLARD_BLOCKED_REFERRERS_FILE
+
 # ─── Visitor identity ────────────────────────────────────────────────────────
 
 # Days a visitor-ID salt stays in use before rotating.

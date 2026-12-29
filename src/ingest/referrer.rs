@@ -158,7 +158,7 @@ fn country_host(host: &str) -> Option<&'static str> {
 ///
 /// Only characters a host can contain are accepted. The value is shown in
 /// reports, and the referrer is whatever the sender wrote.
-fn host(referrer: &str) -> Option<String> {
+pub(super) fn host(referrer: &str) -> Option<String> {
     let rest = referrer.split_once("://").map_or(referrer, |(_, r)| r);
     let authority = rest.split(['/', '?', '#']).next()?;
     let host = authority.rsplit('@').next()?.split(':').next()?.trim();

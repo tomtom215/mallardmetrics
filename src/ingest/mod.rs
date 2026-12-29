@@ -1,4 +1,5 @@
 pub mod asn;
+pub mod blocklist;
 pub mod buffer;
 pub mod extras;
 pub mod geoip;

@@ -95,7 +95,7 @@ export function BreakdownList({ rows, label = 'Value', slug = '', columns, onFil
                   ? html`<button type="button" class="bar-label bar-link" title=${`${value} - click to filter everything to this`} onClick=${() => onFilter(row.value == null ? '(unknown)' : row.value)}>${value}</button>`
                   : html`<span class="bar-label" title=${value}>${value}</span>`}
               </td>
-              ${cols.map(([, key, fmt]) => html`<td class="numeric">${(fmt || num)(row[key])}</td>`)}
+              ${cols.map(([, key, fmt], i) => html`<td class="numeric">${(fmt || num)(row[key])}${i === 0 && row.comparison && html`<span class="row-delta"><${Delta} before=${row.comparison[key]} after=${row[key]} /></span>`}</td>`)}
             </tr>
           `;
         })}

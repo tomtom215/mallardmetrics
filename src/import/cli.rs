@@ -137,7 +137,7 @@ fn open_input(files: &[String]) -> Result<Box<dyn BufRead>, String> {
     let mut input: Box<dyn BufRead> = Box::new(std::io::empty());
     for file in files {
         let next: Box<dyn BufRead> = if file == "-" {
-            Box::new(BufReader::new(std::io::stdin().lock()))
+            Box::new(std::io::stdin().lock())
         } else {
             std::fs::File::open(file)
                 .map(|f| Box::new(BufReader::with_capacity(1 << 20, f)))

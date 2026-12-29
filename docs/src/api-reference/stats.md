@@ -88,7 +88,8 @@ same dates 365 days earlier:
 
 Both periods have the same length. If the requested one includes today, the earlier one
 stops at the same time of day. While timestamps are rounded that is not possible for a
-single day, and `comparison` is absent. Only this route reads `compare`.
+single day, and `comparison` is absent. `compare` is read by this route, by the time
+series and by the breakdowns.
 
 ## `GET /api/stats/timeseries`
 
@@ -100,6 +101,18 @@ One entry per bucket, empty ones included. Buckets are hours up to 2 days
 (`2026-12-01 14:00`), days up to 120 days, and weeks above that. Weeks start on Monday;
 the first and last may lie partly outside the range.
 
+With `compare`, each bucket carries the same bucket of the earlier period:
+
+```json
+[{"date": "2026-12-01", "visitors": 42, "pageviews": 130,
+  "comparison": {"date": "2026-11-01", "visitors": 39, "pageviews": 118}}]
+```
+
+The earlier bucket covers exactly the same length of time, moved back by the distance
+between the two periods, so with weekly buckets its `date` need not be a Monday. If the
+requested period includes today, the earlier one stops at the same time of day and the
+buckets after that have no `comparison`.
+
 ## `GET /api/stats/breakdown/{dimension}`
 
 ```json
@@ -107,6 +120,16 @@ the first and last may lie partly outside the range.
 ```
 
 Ordered by visitors. `limit` is 10 by default, at most 1000.
+
+With `compare`, each row carries the counts of the same value in the earlier period,
+whatever its rank was then; zeros mean it did not occur:
+
+```json
+[{"value": "/pricing", "visitors": 210, "pageviews": 260, "events": 271,
+  "comparison": {"visitors": 188, "pageviews": 240, "events": 251}}]
+```
+
+`entry-pages` and `exit-pages` include `sessions` in the comparison too.
 
 | Dimension | Groups by |
 |---|---|

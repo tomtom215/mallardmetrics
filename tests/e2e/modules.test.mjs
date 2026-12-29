@@ -363,6 +363,19 @@ test('values are named for a reader, and filtered by what is stored', () => {
   assert.equal(V.valueLabel('pages', 'DE'), 'DE');
 });
 
+test('the headline, the chart and the breakdowns ask for the same comparison', () => {
+  const view = { siteId: 'a.com', period: '7d', filters: [], compare: 'previous_period', limits: {} };
+  for (const key of ['main', 'timeseries', 'bd:pages']) {
+    assert.match(V.reportUrl(key, view), /[?&]compare=previous_period(&|$)/, key);
+  }
+  for (const key of ['main', 'timeseries', 'bd:pages', 'goals']) {
+    assert.doesNotMatch(V.reportUrl(key, { ...view, compare: 'none' }), /compare=/, key);
+  }
+  // Reports without a comparison of their own never send one.
+  assert.doesNotMatch(V.reportUrl('goals', view), /compare=/);
+  assert.doesNotMatch(V.reportUrl('realtime', view), /compare=/);
+});
+
 test('the future is not drawn as a fall to zero', () => {
   const now = new Date('2026-12-14T09:30:00Z');
   const hours = Array.from({ length: 24 }, (_, h) => ({ date: `2026-12-14 ${String(h).padStart(2, '0')}:00` }));

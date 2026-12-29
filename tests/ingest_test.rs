@@ -3140,3 +3140,112 @@ async fn test_a_malformed_json_body_is_a_json_bad_request() {
         );
     }
 }
+
+// ── Period comparison on time series and breakdowns ──────────────────────
+
+#[tokio::test]
+async fn test_timeseries_and_breakdowns_compare_with_the_earlier_window() {
+    let (state, _dir) = plain_state();
+    // Three days each of two adjacent windows, with different traffic.
+    insert_rows(&state, "cmp.test", "2024-03-01", 10);
+    insert_rows(&state, "cmp.test", "2024-03-03", 20);
+    insert_rows(&state, "cmp.test", "2024-03-04", 30);
+    insert_rows(&state, "cmp.test", "2024-03-06", 40);
+    let current = "site_id=cmp.test&start_date=2024-03-04&end_date=2024-03-06";
+    let earlier = "site_id=cmp.test&start_date=2024-03-01&end_date=2024-03-03";
+
+    // Time series: every bucket carries the matching bucket of the earlier
+    // window, and those figures are the earlier window's own series.
+    let compared = body_json(
+        get(
+            &state,
+            &format!("/api/stats/timeseries?{current}&compare=previous_period"),
+        )
+        .await,
+    )
+    .await;
+    let plain = body_json(get(&state, &format!("/api/stats/timeseries?{earlier}")).await).await;
+    let compared = compared.as_array().unwrap();
+    let plain = plain.as_array().unwrap();
+    assert_eq!(compared.len(), 3);
+    assert_eq!(plain.len(), 3);
+    for (bucket, before) in compared.iter().zip(plain) {
+        assert_eq!(bucket["comparison"]["date"], before["date"], "{bucket}");
+        assert_eq!(
+            bucket["comparison"]["pageviews"], before["pageviews"],
+            "{bucket}"
+        );
+        assert_eq!(
+            bucket["comparison"]["visitors"], before["visitors"],
+            "{bucket}"
+        );
+    }
+    assert_eq!(compared[0]["pageviews"], 30);
+    assert_eq!(compared[0]["comparison"]["pageviews"], 10);
+    assert_eq!(compared[1]["pageviews"], 0);
+    assert_eq!(compared[1]["comparison"]["pageviews"], 0);
+    assert_eq!(compared[2]["comparison"]["pageviews"], 20);
+
+    // Without `compare` nothing is added.
+    let bare = body_json(get(&state, &format!("/api/stats/timeseries?{current}")).await).await;
+    assert!(bare[0].get("comparison").is_none(), "{bare}");
+
+    // Breakdowns: each row carries the same value's counts in the earlier
+    // window, and they agree with that window's own breakdown.
+    let rows = body_json(
+        get(
+            &state,
+            &format!("/api/stats/breakdown/pages?{current}&compare=previous_period&limit=3"),
+        )
+        .await,
+    )
+    .await;
+    let before = body_json(
+        get(
+            &state,
+            &format!("/api/stats/breakdown/pages?{earlier}&limit=1000"),
+        )
+        .await,
+    )
+    .await;
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    for row in rows {
+        let want = before
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["value"] == row["value"])
+            .unwrap_or_else(|| panic!("{} was visited in both windows", row["value"]));
+        assert_eq!(row["comparison"]["pageviews"], want["pageviews"], "{row}");
+        assert_eq!(row["comparison"]["visitors"], want["visitors"], "{row}");
+        assert_eq!(row["comparison"]["events"], want["events"], "{row}");
+    }
+    // Entry pages carry the session count too, and a page that only existed in
+    // the current window compares with zero rather than being left out.
+    let entries = body_json(
+        get(
+            &state,
+            &format!("/api/stats/breakdown/entry-pages?{current}&compare=year_over_year"),
+        )
+        .await,
+    )
+    .await;
+    for row in entries.as_array().unwrap() {
+        assert_eq!(
+            row["comparison"]["sessions"], 0,
+            "nothing a year earlier: {row}"
+        );
+        assert_eq!(row["comparison"]["visitors"], 0, "{row}");
+    }
+
+    // A bad mode is rejected on these routes as on the headline route.
+    for route in ["timeseries", "breakdown/pages"] {
+        let response = get(
+            &state,
+            &format!("/api/stats/{route}?{current}&compare=last_week"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{route}");
+    }
+}

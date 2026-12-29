@@ -36,7 +36,7 @@ IP addresses are stored.
   somebody who comes every day about 30 times, and weekly retention needs a
   [longer setting](docs/src/privacy-gdpr.md#salt-rotation).
 - One process on one machine. One admin account and API keys; no user accounts.
-- No capacity figures are published.
+- Capacity: on one 4-core machine the release binary accepted about 28,000 events per second over HTTP with the load generator on the same machine, losing none. Report times are in [PERF.md](PERF.md); nothing is measured for one site with years of traffic.
 
 ## Quick start
 

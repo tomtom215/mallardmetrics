@@ -613,6 +613,7 @@ fn build_state(config: &Config) -> Result<Arc<AppState>, String> {
         allowed_sites: config.site_ids.clone(),
         geoip: GeoIpReader::open(config.geoip_db_path.as_deref()),
         datacenter: open_datacenter_filter(config)?,
+        referrer_blocklist: load_referrer_blocklist(config)?,
         filter_bots: config.filter_bots,
         sessions: SessionStore::with_capacity(config.session_ttl_secs, config.max_sessions),
         api_keys: ApiKeyStore::load_from_disk(config.data_dir.join("api_keys.json"))
@@ -684,6 +685,21 @@ fn open_datacenter_filter(
         "Datacenter traffic filter enabled"
     );
     Ok(filter)
+}
+
+/// The referrer blocklist: empty unless configured, and a list that cannot be
+/// read stops startup for the same reason as the datacenter filter.
+fn load_referrer_blocklist(
+    config: &Config,
+) -> Result<mallard_metrics::ingest::blocklist::ReferrerBlocklist, String> {
+    let list = mallard_metrics::ingest::blocklist::ReferrerBlocklist::load(
+        &config.blocked_referrers,
+        config.blocked_referrers_file.as_deref(),
+    )?;
+    if list.is_enabled() {
+        tracing::info!(hosts = list.len(), "Referrer blocklist enabled");
+    }
+    Ok(list)
 }
 
 /// Hash the admin password supplied through the environment, if any.

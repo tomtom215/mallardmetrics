@@ -27,6 +27,7 @@ start at zero with every start.
 | `mallard_rate_limiter_evictions_total` | counter | Clients forgotten because too many were tracked |
 | `mallard_datacenter_filter` | gauge | 1 if the datacenter filter is on |
 | `mallard_datacenter_filtered_total` | counter | Events dropped by it |
+| `mallard_referrer_blocked_total` | counter | Events dropped by the referrer blocklist |
 | `mallard_filter_bots` | gauge | 1 if the bot filter is on |
 | `mallard_geoip_loaded` | gauge | 1 if a location database is loaded |
 | `mallard_behavioral_extension` | gauge | 1 if the extension is loaded |
